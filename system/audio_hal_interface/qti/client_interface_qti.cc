@@ -143,13 +143,15 @@ public:
   void serviceDied(uint64_t /*cookie*/,
                    const ::android::wp<::android::hidl::base::V1_0::IBase>& /*who*/) override {
     log::warn("restarting connection with new Audio Hal");
-    if (bluetooth_audio_clientif_ && message_loop_ != nullptr) {
+    // Runs on a hwbinder thread: the WeakPtr is only checked when the task
+    // runs on message_loop_, which drops it if the client is gone.
+    if (message_loop_ != nullptr) {
       // restart the session on the correct thread
       message_loop_->DoInThread(
               base::BindOnce(&BluetoothAudioSinkClientInterface::RenewAudioProviderAndSession,
                              bluetooth_audio_clientif_));
     } else {
-      log::error("BluetoothAudioSinkClientInterface corrupted or destroyed");
+      log::error("BluetoothAudioSinkClientInterface has no message loop");
     }
   }
 
