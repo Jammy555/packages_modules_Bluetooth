@@ -228,7 +228,12 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
                                                        death_recipient_.get(), cookie);
   if (binder_status != STATUS_OK) {
     log::error("Failed to linkToDeath {}", static_cast<int>(binder_status));
-    delete cookie;
+    // libbinder_ndk synchronously runs the OnUnlinked callback (which deletes
+    // cookie) on failure whenever both binder and recipient are non-null.
+    // Only free manually on STATUS_UNEXPECTED_NULL when OnUnlinked is skipped.
+    if (binder_status == STATUS_UNEXPECTED_NULL) {
+      delete cookie;
+    }
     cookie = nullptr;
   }
   death_cookie_ = cookie;
