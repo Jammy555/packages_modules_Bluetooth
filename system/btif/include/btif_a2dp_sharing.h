@@ -48,3 +48,11 @@ int btif_a2dp_sharing_hold_ms(void);
 int btif_a2dp_sharing_audio_delay(void);
 // Recomputes the hold; true when it changed (the reported audio delay changes with it)
 bool btif_a2dp_sharing_update_hold(void);
+
+// Per-headset channel routing modes (persist.bluetooth.a2dp_sharing.ch.<ADDR>)
+constexpr int A2DP_SHARING_CH_STEREO = 0;
+constexpr int A2DP_SHARING_CH_LEFT_ONLY = 1;
+constexpr int A2DP_SHARING_CH_RIGHT_ONLY = 2;
+
+// Returns 0 (Stereo), 1 (Left bud only, mono downmix), or 2 (Right bud only, mono downmix).
+int btif_a2dp_sharing_get_channel_mode(const RawAddress& bd_addr);

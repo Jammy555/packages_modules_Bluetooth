@@ -124,7 +124,14 @@ typedef struct {
 
 static bool ldac_abr_loaded = true;  // the library is statically linked
 
-static tA2DP_LDAC_ENCODER_CB a2dp_ldac_encoder_cb;
+static constexpr int kMaxLdacEncoderSlots = 2;
+static tA2DP_LDAC_ENCODER_CB a2dp_ldac_encoder_cbs[kMaxLdacEncoderSlots];
+static int a2dp_ldac_encoder_slot = 0;
+#define a2dp_ldac_encoder_cb (a2dp_ldac_encoder_cbs[a2dp_ldac_encoder_slot])
+
+void a2dp_vendor_ldac_encoder_select_slot(int slot) {
+  a2dp_ldac_encoder_slot = (slot >= 0 && slot < kMaxLdacEncoderSlots) ? slot : 0;
+}
 
 static void a2dp_vendor_ldac_encoder_update(A2dpCodecConfig* a2dp_codec_config,
                                             bool* p_restart_input, bool* p_restart_output,
@@ -142,8 +149,12 @@ bool A2DP_VendorLoadEncoderLdac(void) {
 }
 
 void A2DP_VendorUnloadEncoderLdac(void) {
-  // Cleanup any LDAC-related state
-  a2dp_vendor_ldac_encoder_cleanup();
+  // Cleanup any LDAC-related state across all slots
+  for (int i = 0; i < kMaxLdacEncoderSlots; i++) {
+    a2dp_ldac_encoder_slot = i;
+    a2dp_vendor_ldac_encoder_cleanup();
+  }
+  a2dp_ldac_encoder_slot = 0;
 }
 
 void a2dp_vendor_ldac_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params,
@@ -172,6 +183,11 @@ void a2dp_vendor_ldac_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_
   bool config_updated = false;
   a2dp_vendor_ldac_encoder_update(a2dp_codec_config, &restart_input, &restart_output,
                                   &config_updated);
+
+  if (a2dp_ldac_encoder_slot == 1) {
+    a2dp_ldac_encoder_cbs[1].ldac_feeding_state = a2dp_ldac_encoder_cbs[0].ldac_feeding_state;
+    a2dp_ldac_encoder_cbs[1].timestamp = a2dp_ldac_encoder_cbs[0].timestamp;
+  }
 }
 
 // Update the A2DP LDAC encoder.
@@ -233,7 +249,13 @@ static void a2dp_vendor_ldac_encoder_update(A2dpCodecConfig* a2dp_codec_config,
 
   int ldac_eqmid = LDAC_ABR_MODE_EQMID;
   if (p_encoder_params->quality_mode_index == A2DP_LDAC_QUALITY_ABR) {
-    if (!ldac_abr_loaded) {
+    if (a2dp_ldac_encoder_slot == 1) {
+      // Slot 1 mirrors slot 0's ABR EQMID directly instead of running a second ABR controller.
+      if (a2dp_ldac_encoder_cbs[0].last_ldac_abr_eqmid >= 0) {
+        ldac_eqmid = a2dp_ldac_encoder_cbs[0].last_ldac_abr_eqmid;
+      }
+      a2dp_ldac_encoder_cb.last_ldac_abr_eqmid = ldac_eqmid;
+    } else if (!ldac_abr_loaded) {
       p_encoder_params->quality_mode_index = A2DP_LDAC_QUALITY_MID;
       log::warn("LDAC ABR library is not loaded, resetting quality mode to {}",
                 quality_mode_index_to_name(p_encoder_params->quality_mode_index));
@@ -340,7 +362,7 @@ void a2dp_vendor_ldac_feeding_flush(void) {
 
 uint64_t a2dp_vendor_ldac_get_encoder_interval_ms(void) { return A2DP_LDAC_ENCODER_INTERVAL_MS; }
 
-int a2dp_vendor_ldac_get_effective_frame_size() { return a2dp_ldac_encoder_cb.TxAaMtuSize; }
+int a2dp_vendor_ldac_get_effective_frame_size() { return a2dp_ldac_encoder_cbs[0].TxAaMtuSize; }
 
 void a2dp_vendor_ldac_send_frames(uint64_t timestamp_us) {
   uint8_t nb_frame = 0;
@@ -353,7 +375,14 @@ void a2dp_vendor_ldac_send_frames(uint64_t timestamp_us) {
   }
 
   for (uint8_t counter = 0; counter < nb_iterations; counter++) {
-    if (a2dp_ldac_encoder_cb.has_ldac_abr_handle) {
+    if (a2dp_ldac_encoder_slot == 1) {
+      int target_eqmid = a2dp_ldac_encoder_cbs[0].last_ldac_abr_eqmid;
+      if (target_eqmid >= 0 && target_eqmid != a2dp_ldac_encoder_cb.last_ldac_abr_eqmid &&
+          a2dp_ldac_encoder_cb.has_ldac_handle &&
+          ldacBT_set_eqmid(a2dp_ldac_encoder_cb.ldac_handle, target_eqmid) == 0) {
+        a2dp_ldac_encoder_cb.last_ldac_abr_eqmid = target_eqmid;
+      }
+    } else if (a2dp_ldac_encoder_cb.has_ldac_abr_handle) {
       int flag_enable = 1;
       int prev_eqmid = a2dp_ldac_encoder_cb.last_ldac_abr_eqmid;
       a2dp_ldac_encoder_cb.last_ldac_abr_eqmid =
@@ -579,8 +608,9 @@ void a2dp_vendor_ldac_set_transmit_queue_length(size_t transmit_queue_length) {
 }
 
 void A2dpCodecConfigLdacSource::debug_codec_dump(int fd) {
-  a2dp_ldac_encoder_stats_t* stats = &a2dp_ldac_encoder_cb.stats;
-  tA2DP_LDAC_ENCODER_PARAMS* p_encoder_params = &a2dp_ldac_encoder_cb.ldac_encoder_params;
+  tA2DP_LDAC_ENCODER_CB& cb = a2dp_ldac_encoder_cbs[0];
+  a2dp_ldac_encoder_stats_t* stats = &cb.stats;
+  tA2DP_LDAC_ENCODER_PARAMS* p_encoder_params = &cb.ldac_encoder_params;
 
   A2dpCodecConfig::debug_codec_dump(fd);
 
@@ -588,15 +618,15 @@ void A2dpCodecConfigLdacSource::debug_codec_dump(int fd) {
           quality_mode_index_to_name(p_encoder_params->quality_mode_index).c_str());
 
   dprintf(fd, "  LDAC transmission bitrate (Kbps)                        : %d\n",
-          ldacBT_get_bitrate(a2dp_ldac_encoder_cb.ldac_handle));
+          ldacBT_get_bitrate(cb.ldac_handle));
 
   dprintf(fd, "  LDAC saved transmit queue length                        : %zu\n",
-          a2dp_ldac_encoder_cb.TxQueueLength);
-  if (a2dp_ldac_encoder_cb.has_ldac_abr_handle) {
+          cb.TxQueueLength);
+  if (cb.has_ldac_abr_handle) {
     dprintf(fd, "  LDAC adaptive bit rate encode quality mode index        : %d\n",
-            a2dp_ldac_encoder_cb.last_ldac_abr_eqmid);
+            cb.last_ldac_abr_eqmid);
     dprintf(fd, "  LDAC adaptive bit rate adjustments                      : %zu\n",
-            a2dp_ldac_encoder_cb.ldac_abr_adjustments);
+            cb.ldac_abr_adjustments);
   }
   dprintf(fd, "  Encoder interval (ms): %" PRIu64 "\n", a2dp_vendor_ldac_get_encoder_interval_ms());
   dprintf(fd, "  Effective MTU: %d\n", a2dp_vendor_ldac_get_effective_frame_size());

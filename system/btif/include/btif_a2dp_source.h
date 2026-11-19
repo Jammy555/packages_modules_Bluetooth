@@ -121,6 +121,11 @@ void btif_a2dp_source_set_tx_flush(bool enable);
 // Returns the next A2DP buffer to send if available, otherwise NULL.
 BT_HDR* btif_a2dp_source_audio_readbuf(void);
 
+// Get the next A2DP buffer encoded specifically for the AudioShare secondary sink
+// (when active and sharing sinks use different L/R channel modes).
+// Returns nullptr when both sinks share the same encoded stream.
+BT_HDR* btif_a2dp_source_sharing_audio_readbuf(void);
+
 // Dump debug-related information for the A2DP Source module.
 // |fd| is the file descriptor to use for writing the ASCII formatted
 // information.

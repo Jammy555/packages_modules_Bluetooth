@@ -99,7 +99,8 @@ static const tA2DP_ENCODER_INTERFACE a2dp_encoder_interface_ldac = {
         a2dp_vendor_ldac_get_encoder_interval_ms,
         a2dp_vendor_ldac_get_effective_frame_size,
         a2dp_vendor_ldac_send_frames,
-        a2dp_vendor_ldac_set_transmit_queue_length};
+        a2dp_vendor_ldac_set_transmit_queue_length,
+        a2dp_vendor_ldac_encoder_select_slot};
 
 // Builds the LDAC Media Codec Capabilities byte sequence beginning from the
 // LOSC octet. |media_type| is the media type |AVDT_MEDIA_TYPE_*|.

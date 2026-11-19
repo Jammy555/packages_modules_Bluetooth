@@ -83,4 +83,7 @@ int a2dp_aac_get_effective_frame_size();
 // |timestamp_us| is the current timestamp (in microseconds).
 void a2dp_aac_send_frames(uint64_t timestamp_us);
 
+// Select the active AAC encoder slot (0 = primary, 1 = sharing).
+void a2dp_aac_encoder_select_slot(int slot);
+
 #endif  // A2DP_AAC_ENCODER_H

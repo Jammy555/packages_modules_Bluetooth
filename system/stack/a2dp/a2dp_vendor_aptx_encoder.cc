@@ -87,7 +87,14 @@ typedef struct {
   a2dp_aptx_encoder_stats_t stats;
 } tA2DP_APTX_ENCODER_CB;
 
-static tA2DP_APTX_ENCODER_CB a2dp_aptx_encoder_cb;
+static constexpr int kMaxAptxEncoderSlots = 2;
+static tA2DP_APTX_ENCODER_CB a2dp_aptx_encoder_cbs[kMaxAptxEncoderSlots];
+static int a2dp_aptx_encoder_slot = 0;
+#define a2dp_aptx_encoder_cb (a2dp_aptx_encoder_cbs[a2dp_aptx_encoder_slot])
+
+void a2dp_vendor_aptx_encoder_select_slot(int slot) {
+  a2dp_aptx_encoder_slot = (slot >= 0 && slot < kMaxAptxEncoderSlots) ? slot : 0;
+}
 
 static void a2dp_vendor_aptx_encoder_update(A2dpCodecConfig* a2dp_codec_config,
                                             bool* p_restart_input, bool* p_restart_output,
@@ -126,7 +133,7 @@ void a2dp_vendor_aptx_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_
                                    A2dpCodecConfig* a2dp_codec_config,
                                    a2dp_source_read_callback_t read_callback,
                                    a2dp_source_enqueue_callback_t enqueue_callback) {
-  memset(&a2dp_aptx_encoder_cb, 0, sizeof(a2dp_aptx_encoder_cb));
+  a2dp_vendor_aptx_encoder_cleanup();
 
   a2dp_aptx_encoder_cb.stats.session_start_us = bluetooth::common::time_get_os_boottime_us();
 
@@ -153,6 +160,12 @@ void a2dp_vendor_aptx_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_
   bool config_updated = false;
   a2dp_vendor_aptx_encoder_update(a2dp_codec_config, &restart_input, &restart_output,
                                   &config_updated);
+
+  if (a2dp_aptx_encoder_slot == 1) {
+    a2dp_aptx_encoder_cbs[1].framing_params.frame_size_counter =
+            a2dp_aptx_encoder_cbs[0].framing_params.frame_size_counter;
+    a2dp_aptx_encoder_cbs[1].timestamp = a2dp_aptx_encoder_cbs[0].timestamp;
+  }
 }
 
 // Update the A2DP aptX encoder.
@@ -284,11 +297,11 @@ void a2dp_vendor_aptx_feeding_flush(void) {
 }
 
 uint64_t a2dp_vendor_aptx_get_encoder_interval_ms(void) {
-  return a2dp_aptx_encoder_cb.framing_params.sleep_time_ns / (1000 * 1000);
+  return a2dp_aptx_encoder_cbs[0].framing_params.sleep_time_ns / (1000 * 1000);
 }
 
 int a2dp_vendor_aptx_get_effective_frame_size() {
-  return a2dp_aptx_encoder_cb.peer_params.peer_mtu;
+  return a2dp_aptx_encoder_cbs[0].peer_params.peer_mtu;
 }
 
 void a2dp_vendor_aptx_send_frames(uint64_t /* timestamp_us */) {
@@ -397,7 +410,7 @@ static size_t aptx_encode_16bit(tAPTX_FRAMING_PARAMS* framing_params, size_t* da
 }
 
 void A2dpCodecConfigAptx::debug_codec_dump(int fd) {
-  a2dp_aptx_encoder_stats_t* stats = &a2dp_aptx_encoder_cb.stats;
+  a2dp_aptx_encoder_stats_t* stats = &a2dp_aptx_encoder_cbs[0].stats;
 
   A2dpCodecConfig::debug_codec_dump(fd);
 

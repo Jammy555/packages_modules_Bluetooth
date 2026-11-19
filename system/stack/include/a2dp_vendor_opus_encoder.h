@@ -55,4 +55,7 @@ void a2dp_vendor_opus_set_transmit_queue_length(size_t transmit_queue_length);
 // Get the A2DP Opus encoded maximum frame size
 int a2dp_vendor_opus_get_effective_frame_size();
 
+// Select the active Opus encoder slot (0 = primary, 1 = sharing).
+void a2dp_vendor_opus_encoder_select_slot(int slot);
+
 #endif  // A2DP_VENDOR_OPUS_ENCODER_H

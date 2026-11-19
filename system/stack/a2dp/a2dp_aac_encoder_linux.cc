@@ -239,6 +239,8 @@ uint64_t a2dp_aac_get_encoder_interval_ms() { return a2dp_aac_encoder_cb.encoder
 
 void a2dp_aac_set_transmit_queue_length(size_t /* transmit_queue_length */) {}
 
+void a2dp_aac_encoder_select_slot(int /* slot */) {}
+
 int a2dp_aac_get_effective_frame_size() { return a2dp_aac_encoder_cb.TxAaMtuSize; }
 
 void a2dp_aac_send_frames(uint64_t timestamp_us) {

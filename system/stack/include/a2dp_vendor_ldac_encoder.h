@@ -65,4 +65,7 @@ void a2dp_vendor_ldac_send_frames(uint64_t timestamp_us);
 // Set transmit queue length for the A2DP LDAC ABR(Adaptive Bit Rate) mechanism.
 void a2dp_vendor_ldac_set_transmit_queue_length(size_t transmit_queue_length);
 
+// Select the active LDAC encoder slot (0 = primary, 1 = sharing).
+void a2dp_vendor_ldac_encoder_select_slot(int slot);
+
 #endif  // A2DP_VENDOR_LDAC_ENCODER_H

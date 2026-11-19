@@ -90,7 +90,14 @@ typedef struct {
   a2dp_opus_encoder_stats_t stats;
 } tA2DP_OPUS_ENCODER_CB;
 
-static tA2DP_OPUS_ENCODER_CB a2dp_opus_encoder_cb;
+static constexpr int kMaxOpusEncoderSlots = 2;
+static tA2DP_OPUS_ENCODER_CB a2dp_opus_encoder_cbs[kMaxOpusEncoderSlots];
+static int a2dp_opus_encoder_slot = 0;
+#define a2dp_opus_encoder_cb (a2dp_opus_encoder_cbs[a2dp_opus_encoder_slot])
+
+void a2dp_vendor_opus_encoder_select_slot(int slot) {
+  a2dp_opus_encoder_slot = (slot >= 0 && slot < kMaxOpusEncoderSlots) ? slot : 0;
+}
 
 static bool a2dp_vendor_opus_encoder_update(uint16_t peer_mtu, A2dpCodecConfig* a2dp_codec_config,
                                             bool* p_restart_input, bool* p_restart_output,
@@ -160,6 +167,11 @@ void a2dp_vendor_opus_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_
 
   a2dp_vendor_opus_encoder_update(a2dp_opus_encoder_cb.peer_mtu, a2dp_codec_config, &restart_input,
                                   &restart_output, &config_updated);
+
+  if (a2dp_opus_encoder_slot == 1) {
+    a2dp_opus_encoder_cbs[1].opus_feeding_state = a2dp_opus_encoder_cbs[0].opus_feeding_state;
+    a2dp_opus_encoder_cbs[1].timestamp = a2dp_opus_encoder_cbs[0].timestamp;
+  }
 
   return;
 }
@@ -274,8 +286,8 @@ void a2dp_vendor_opus_feeding_flush(void) {
 }
 
 uint64_t a2dp_vendor_opus_get_encoder_interval_ms(void) {
-  return (a2dp_opus_encoder_cb.opus_encoder_params.framesize * 1000) /
-         a2dp_opus_encoder_cb.opus_encoder_params.sample_rate;
+  return (a2dp_opus_encoder_cbs[0].opus_encoder_params.framesize * 1000) /
+         a2dp_opus_encoder_cbs[0].opus_encoder_params.sample_rate;
 }
 
 void a2dp_vendor_opus_send_frames(uint64_t timestamp_us) {
@@ -448,11 +460,12 @@ void a2dp_vendor_opus_set_transmit_queue_length(size_t transmit_queue_length) {
   return;
 }
 
-int a2dp_vendor_opus_get_effective_frame_size() { return a2dp_opus_encoder_cb.TxAaMtuSize; }
+int a2dp_vendor_opus_get_effective_frame_size() { return a2dp_opus_encoder_cbs[0].TxAaMtuSize; }
 
 void A2dpCodecConfigOpusSource::debug_codec_dump(int fd) {
-  a2dp_opus_encoder_stats_t* stats = &a2dp_opus_encoder_cb.stats;
-  tA2DP_OPUS_ENCODER_PARAMS* p_encoder_params = &a2dp_opus_encoder_cb.opus_encoder_params;
+  tA2DP_OPUS_ENCODER_CB& cb = a2dp_opus_encoder_cbs[0];
+  a2dp_opus_encoder_stats_t* stats = &cb.stats;
+  tA2DP_OPUS_ENCODER_PARAMS* p_encoder_params = &cb.opus_encoder_params;
 
   A2dpCodecConfig::debug_codec_dump(fd);
 
@@ -475,7 +488,7 @@ void A2dpCodecConfigOpusSource::debug_codec_dump(int fd) {
           p_encoder_params->bitrate);
 
   dprintf(fd, "  OPUS saved transmit queue length                        : %zu\n",
-          a2dp_opus_encoder_cb.TxQueueLength);
+          cb.TxQueueLength);
 
   return;
 }

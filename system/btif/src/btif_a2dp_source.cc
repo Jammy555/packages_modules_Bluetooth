@@ -31,6 +31,7 @@
 #include <stdio.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -76,6 +77,11 @@
 using bluetooth::audio::a2dp::Status;
 using bluetooth::common::RepeatingTimer;
 using namespace bluetooth;
+
+// Weak fallback for isolated test targets that compile btif_a2dp_source without btif_a2dp_sharing
+__attribute__((weak)) int btif_a2dp_sharing_get_channel_mode(const RawAddress& /* bd_addr */) {
+  return A2DP_SHARING_CH_STEREO;
+}
 
 /**
  * The typical runlevel of the tx queue size is ~1 buffer
@@ -193,10 +199,16 @@ public:
 
   BtifA2dpSource()
       : tx_audio_queue(nullptr),
+        tx_sharing_audio_queue(nullptr),
         tx_flush(false),
         sw_audio_is_encoding(false),
         encoder_interface(nullptr),
         encoder_interval_ms(0),
+        encoder_peer_params{},
+        pcm_bits_per_sample(16),
+        pcm_channel_count(2),
+        sharing_slot_initialized(false),
+        sharing_slot_needs_flush(false),
         state_(kStateOff) {}
 
   void Reset() {
@@ -208,8 +220,21 @@ public:
       media_alarm.CancelAndWait();
       wakelock_release();
     }
+    if (sharing_slot_initialized && encoder_interface != nullptr &&
+        encoder_interface->select_slot != nullptr) {
+      encoder_interface->select_slot(1);
+      encoder_interface->encoder_cleanup();
+      encoder_interface->select_slot(0);
+    }
+    sharing_slot_initialized = false;
+    sharing_slot_needs_flush.store(false);
+    fixed_queue_free(tx_sharing_audio_queue, osi_free);
+    tx_sharing_audio_queue = nullptr;
     encoder_interface = nullptr;
     encoder_interval_ms = 0;
+    encoder_peer_params = {};
+    pcm_bits_per_sample = 16;
+    pcm_channel_count = 2;
     stats.Reset();
     accumulated_stats.Reset();
     state_ = kStateOff;
@@ -232,11 +257,17 @@ public:
   void SetState(BtifA2dpSource::RunState state) { state_ = state; }
 
   fixed_queue_t* tx_audio_queue;
+  fixed_queue_t* tx_sharing_audio_queue;
   bool tx_flush; /* Discards any outgoing data when true */
   bool sw_audio_is_encoding;
   RepeatingTimer media_alarm;
   const tA2DP_ENCODER_INTERFACE* encoder_interface;
   uint64_t encoder_interval_ms; /* Local copy of the encoder interval */
+  tA2DP_ENCODER_INIT_PEER_PARAMS encoder_peer_params;
+  int pcm_bits_per_sample;
+  int pcm_channel_count;
+  bool sharing_slot_initialized;
+  std::atomic<bool> sharing_slot_needs_flush;
   BtifMediaStats stats;
   BtifMediaStats accumulated_stats;
 
@@ -254,6 +285,133 @@ static bluetooth::common::MessageLoopThread btif_a2dp_source_thread(
 
 static BtifA2dpSource btif_a2dp_source_cb;
 static uint8_t btif_a2dp_source_dynamic_audio_buffer_size = MAX_OUTPUT_A2DP_FRAME_QUEUE_SZ;
+
+struct StagedEncodedPacket {
+  BT_HDR* p_buf;
+  size_t frames_n;
+};
+
+// Worker-thread-only per-tick state for AudioShare independent per-headset L/R channel routing.
+struct SharingTickState {
+  bool dual_pass = false;
+  int pass = 0;  // 0 = active sink, 1 = sharing sink
+  int active_mode = A2DP_SHARING_CH_STEREO;
+  int sharing_mode = A2DP_SHARING_CH_STEREO;
+  std::vector<uint8_t> raw_pcm;
+  std::vector<uint32_t> read_sizes;
+  size_t replay_read_idx = 0;
+  size_t replay_pcm_offset = 0;
+  std::vector<StagedEncodedPacket> pass0_packets;
+  std::vector<BT_HDR*> pass1_packets;
+
+  void ResetForTick(bool is_dual, int act_mode, int shr_mode) {
+    dual_pass = is_dual;
+    pass = 0;
+    active_mode = act_mode;
+    sharing_mode = shr_mode;
+    raw_pcm.clear();
+    read_sizes.clear();
+    replay_read_idx = 0;
+    replay_pcm_offset = 0;
+    pass0_packets.clear();
+    pass1_packets.clear();
+  }
+};
+
+static SharingTickState s_sharing_tick;
+
+// In-place overflow-safe Stereo -> Mono-bud routing for 16-bit, 24-bit packed LE, and 32-bit PCM.
+// Mode 0: Stereo (no-op)
+// Mode 1: Left bud only (Right muted; safe (L+R)/2 mono on Left, Right = 0)
+// Mode 2: Right bud only (Left muted; safe (L+R)/2 mono on Right, Left = 0)
+static void apply_channel_mode_pcm(uint8_t* p_buf, uint32_t len, int bits_per_sample,
+                                   int channel_count, int mode) {
+  if (p_buf == nullptr || len == 0 || channel_count != 2 || mode == A2DP_SHARING_CH_STEREO) {
+    return;
+  }
+  if (mode != A2DP_SHARING_CH_LEFT_ONLY && mode != A2DP_SHARING_CH_RIGHT_ONLY) {
+    return;
+  }
+
+  if (bits_per_sample == 16) {
+    constexpr size_t kFrameBytes = 4;
+    const size_t limit = len - (len % kFrameBytes);
+    for (size_t off = 0; off < limit; off += kFrameBytes) {
+      int16_t l = 0;
+      int16_t r = 0;
+      std::memcpy(&l, p_buf + off, sizeof(int16_t));
+      std::memcpy(&r, p_buf + off + 2, sizeof(int16_t));
+      int16_t mono = static_cast<int16_t>((static_cast<int32_t>(l) + static_cast<int32_t>(r)) / 2);
+      int16_t out_l = (mode == A2DP_SHARING_CH_LEFT_ONLY) ? mono : 0;
+      int16_t out_r = (mode == A2DP_SHARING_CH_RIGHT_ONLY) ? mono : 0;
+      std::memcpy(p_buf + off, &out_l, sizeof(int16_t));
+      std::memcpy(p_buf + off + 2, &out_r, sizeof(int16_t));
+    }
+  } else if (bits_per_sample == 24) {
+    constexpr size_t kFrameBytes = 6;
+    const size_t limit = len - (len % kFrameBytes);
+    for (size_t off = 0; off < limit; off += kFrameBytes) {
+      const uint8_t* pl = p_buf + off;
+      const uint8_t* pr = p_buf + off + 3;
+      uint32_t ul = static_cast<uint32_t>(pl[0]) | (static_cast<uint32_t>(pl[1]) << 8) |
+                    (static_cast<uint32_t>(pl[2]) << 16);
+      if (ul & 0x00800000u) {
+        ul |= 0xFF000000u;
+      }
+      uint32_t ur = static_cast<uint32_t>(pr[0]) | (static_cast<uint32_t>(pr[1]) << 8) |
+                    (static_cast<uint32_t>(pr[2]) << 16);
+      if (ur & 0x00800000u) {
+        ur |= 0xFF000000u;
+      }
+      int32_t mono = (static_cast<int32_t>(ul) + static_cast<int32_t>(ur)) / 2;
+      uint32_t um = static_cast<uint32_t>(mono);
+      if (mode == A2DP_SHARING_CH_LEFT_ONLY) {
+        p_buf[off + 0] = static_cast<uint8_t>(um & 0xFFu);
+        p_buf[off + 1] = static_cast<uint8_t>((um >> 8) & 0xFFu);
+        p_buf[off + 2] = static_cast<uint8_t>((um >> 16) & 0xFFu);
+        p_buf[off + 3] = 0;
+        p_buf[off + 4] = 0;
+        p_buf[off + 5] = 0;
+      } else {
+        p_buf[off + 0] = 0;
+        p_buf[off + 1] = 0;
+        p_buf[off + 2] = 0;
+        p_buf[off + 3] = static_cast<uint8_t>(um & 0xFFu);
+        p_buf[off + 4] = static_cast<uint8_t>((um >> 8) & 0xFFu);
+        p_buf[off + 5] = static_cast<uint8_t>((um >> 16) & 0xFFu);
+      }
+    }
+  } else if (bits_per_sample == 32) {
+    constexpr size_t kFrameBytes = 8;
+    const size_t limit = len - (len % kFrameBytes);
+    for (size_t off = 0; off < limit; off += kFrameBytes) {
+      int32_t l = 0;
+      int32_t r = 0;
+      std::memcpy(&l, p_buf + off, sizeof(int32_t));
+      std::memcpy(&r, p_buf + off + 4, sizeof(int32_t));
+      int32_t mono = static_cast<int32_t>((static_cast<int64_t>(l) + static_cast<int64_t>(r)) / 2);
+      int32_t out_l = (mode == A2DP_SHARING_CH_LEFT_ONLY) ? mono : 0;
+      int32_t out_r = (mode == A2DP_SHARING_CH_RIGHT_ONLY) ? mono : 0;
+      std::memcpy(p_buf + off, &out_l, sizeof(int32_t));
+      std::memcpy(p_buf + off + 4, &out_r, sizeof(int32_t));
+    }
+  }
+}
+
+static void btif_a2dp_source_cleanup_sharing_slot(void) {
+  if (btif_a2dp_source_cb.sharing_slot_initialized &&
+      btif_a2dp_source_cb.encoder_interface != nullptr &&
+      btif_a2dp_source_cb.encoder_interface->select_slot != nullptr) {
+    btif_a2dp_source_cb.encoder_interface->select_slot(1);
+    btif_a2dp_source_cb.encoder_interface->encoder_cleanup();
+    btif_a2dp_source_cb.encoder_interface->select_slot(0);
+  }
+  btif_a2dp_source_cb.sharing_slot_initialized = false;
+  btif_a2dp_source_cb.sharing_slot_needs_flush.store(false);
+  if (btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+    fixed_queue_flush(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+  }
+}
 
 static void btif_a2dp_source_init_delayed(void);
 static bool btif_a2dp_source_startup(void);
@@ -440,6 +598,7 @@ static bool btif_a2dp_source_startup(void) {
   btif_a2dp_source_cb.Reset();
   btif_a2dp_source_cb.SetState(BtifA2dpSource::kStateStartingUp);
   btif_a2dp_source_cb.tx_audio_queue = fixed_queue_new(SIZE_MAX);
+  btif_a2dp_source_cb.tx_sharing_audio_queue = fixed_queue_new(SIZE_MAX);
 
   if (com_android_bluetooth_flags_a2dp_source_null_fixed_queue()) {
     if (!bluetooth::audio::a2dp::init(get_main_thread(), &a2dp_stream_callbacks,
@@ -594,6 +753,10 @@ void btif_a2dp_source_shutdown(std::promise<void> shutdown_complete_promise) {
 
   bluetooth::audio::a2dp::cleanup();
 
+  btif_a2dp_source_cleanup_sharing_slot();
+  fixed_queue_free(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+  btif_a2dp_source_cb.tx_sharing_audio_queue = nullptr;
+
   fixed_queue_free(btif_a2dp_source_cb.tx_audio_queue, nullptr);
   btif_a2dp_source_cb.tx_audio_queue = nullptr;
 
@@ -681,8 +844,29 @@ static void btif_a2dp_source_setup_codec(const RawAddress& peer_address) {
     return;
   }
 
+  // Clean up any existing sharing encoder slot before (re)initializing slot 0.
+  btif_a2dp_source_cleanup_sharing_slot();
+  if (encoder_interface->select_slot != nullptr) {
+    encoder_interface->select_slot(0);
+  }
+
   encoder_interface->encoder_init(&peer_params, a2dp_codec_config, btif_a2dp_source_read_callback,
                                   btif_a2dp_source_enqueue_callback);
+
+  // Cache peer params and PCM feeding format for per-headset L/R channel routing and lazy slot 1 init.
+  btif_a2dp_source_cb.encoder_peer_params = peer_params;
+  btif_a2dp_source_cb.pcm_bits_per_sample = a2dp_codec_config->getAudioBitsPerSample();
+  {
+    uint8_t codec_info[AVDT_CODEC_SIZE];
+    int channel_count = 2;
+    if (a2dp_codec_config->copyOutOtaCodecConfig(codec_info)) {
+      int ch = A2DP_GetTrackChannelCount(codec_info);
+      if (ch > 0) {
+        channel_count = ch;
+      }
+    }
+    btif_a2dp_source_cb.pcm_channel_count = channel_count;
+  }
 
   // Tell the controller the stream's peak bandwidth, as Qualcomm's stack does
   // (btif_a2dp_source_setup_codec, BTM_FlowSpec). 0 = adaptive bit rate: without it the
@@ -747,7 +931,11 @@ static void btif_a2dp_source_setup_codec(const RawAddress& peer_address) {
 
 static void btif_a2dp_source_cleanup_codec_delayed() {
   log::info("state={}", btif_a2dp_source_cb.StateStr());
+  btif_a2dp_source_cleanup_sharing_slot();
   if (btif_a2dp_source_cb.encoder_interface != nullptr) {
+    if (btif_a2dp_source_cb.encoder_interface->select_slot != nullptr) {
+      btif_a2dp_source_cb.encoder_interface->select_slot(0);
+    }
     btif_a2dp_source_cb.encoder_interface->encoder_cleanup();
     btif_a2dp_source_cb.encoder_interface = nullptr;
   }
@@ -930,6 +1118,10 @@ static void btif_a2dp_source_audio_tx_start_event(void) {
             btif_a2dp_source_cb.encoder_interface->get_encoder_interval_ms());
 
   wakelock_acquire();
+  btif_a2dp_source_cleanup_sharing_slot();
+  if (btif_a2dp_source_cb.encoder_interface->select_slot != nullptr) {
+    btif_a2dp_source_cb.encoder_interface->select_slot(0);
+  }
   btif_a2dp_source_cb.encoder_interface->feeding_reset();
   btif_a2dp_source_cb.tx_flush = false;
   btif_a2dp_source_cb.sw_audio_is_encoding = true;
@@ -969,6 +1161,8 @@ static void btif_a2dp_source_audio_tx_stop_event(void) {
   btif_a2dp_source_cb.media_alarm.CancelAndWait();
   wakelock_release();
 
+  btif_a2dp_source_cleanup_sharing_slot();
+
   bluetooth::audio::a2dp::ack_stream_suspended(Status::SUCCESS);
 
   /* audio engine stopped, reset tx suspended flag */
@@ -976,8 +1170,121 @@ static void btif_a2dp_source_audio_tx_stop_event(void) {
 
   /* Reset the media feeding state */
   if (btif_a2dp_source_cb.encoder_interface != nullptr) {
+    if (btif_a2dp_source_cb.encoder_interface->select_slot != nullptr) {
+      btif_a2dp_source_cb.encoder_interface->select_slot(0);
+    }
     btif_a2dp_source_cb.encoder_interface->feeding_reset();
   }
+}
+
+static void btif_a2dp_source_handle_tx_overflow(size_t frames_n, uint64_t now_us) {
+  // Check for TX queue overflow
+  // TODO: Using frames_n here is probably wrong: should be "+ 1" instead.
+  if (fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue) + frames_n >
+      btif_a2dp_source_dynamic_audio_buffer_size) {
+    log::warn("TX queue buffer size now={} adding={} max={}",
+              (uint32_t)fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue), (uint32_t)frames_n,
+              btif_a2dp_source_dynamic_audio_buffer_size);
+    // Keep track of drop-outs
+    btif_a2dp_source_cb.stats.tx_queue_dropouts++;
+    btif_a2dp_source_cb.stats.tx_queue_last_dropouts_us = now_us;
+
+    // Flush all queued buffers on both active and sharing queues so they stay synchronized
+    size_t drop_n = fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue);
+    btif_a2dp_source_cb.stats.tx_queue_max_dropped_messages =
+            std::max(drop_n, btif_a2dp_source_cb.stats.tx_queue_max_dropped_messages);
+    int num_dropped_encoded_bytes = 0;
+    int num_dropped_encoded_frames = 0;
+    while (fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue)) {
+      btif_a2dp_source_cb.stats.tx_queue_total_dropped_messages++;
+      void* p_data = fixed_queue_try_dequeue(btif_a2dp_source_cb.tx_audio_queue);
+      if (p_data != nullptr) {
+        auto p_dropped_buf = static_cast<BT_HDR*>(p_data);
+        num_dropped_encoded_bytes += p_dropped_buf->len;
+        num_dropped_encoded_frames += p_dropped_buf->layer_specific;
+        osi_free(p_data);
+      }
+    }
+    if (btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+      fixed_queue_flush(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+    }
+    bluetooth::metrics::LogMetricA2dpAudioOverrunEvent(
+            btif_av_source_active_peer(), btif_a2dp_source_cb.encoder_interval_ms, drop_n,
+            num_dropped_encoded_frames, num_dropped_encoded_bytes);
+  }
+}
+
+static void btif_a2dp_source_commit_dual_tick(void) {
+  auto free_staged = []() {
+    for (auto& pkt : s_sharing_tick.pass0_packets) {
+      osi_free(pkt.p_buf);
+    }
+    for (auto* p_buf : s_sharing_tick.pass1_packets) {
+      osi_free(p_buf);
+    }
+    s_sharing_tick.pass0_packets.clear();
+    s_sharing_tick.pass1_packets.clear();
+  };
+
+  uint64_t now_us = bluetooth::common::time_get_os_boottime_us();
+  if (btif_a2dp_source_cb.tx_flush || btif_a2dp_source_cb.tx_audio_queue == nullptr) {
+    if (btif_a2dp_source_cb.tx_audio_queue != nullptr) {
+      btif_a2dp_source_cb.stats.tx_queue_total_flushed_messages +=
+              fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue);
+      btif_a2dp_source_cb.stats.tx_queue_last_flushed_us = now_us;
+      fixed_queue_flush(btif_a2dp_source_cb.tx_audio_queue, osi_free);
+    }
+    if (btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+      fixed_queue_flush(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+    }
+    free_staged();
+    return;
+  }
+
+  const size_t n0 = s_sharing_tick.pass0_packets.size();
+  const size_t n1 = s_sharing_tick.pass1_packets.size();
+
+  // Keep tx_sharing_audio_queue <= tx_audio_queue: if Pass 1 emitted more packets than Pass 0
+  // (e.g., LDAC internal frame accumulator phase difference), drop the oldest excess Pass 1
+  // packets so stale buffers never accumulate.
+  size_t p1_start = 0;
+  if (n1 > n0) {
+    p1_start = n1 - n0;
+    for (size_t i = 0; i < p1_start; i++) {
+      osi_free(s_sharing_tick.pass1_packets[i]);
+    }
+  }
+  const size_t p1_avail = n1 - p1_start;
+
+  for (size_t i = 0; i < n0; i++) {
+    StagedEncodedPacket& pkt = s_sharing_tick.pass0_packets[i];
+    BT_HDR* p_sharing = (i < p1_avail) ? s_sharing_tick.pass1_packets[p1_start + i] : nullptr;
+
+    btif_a2dp_source_handle_tx_overflow(pkt.frames_n, now_us);
+
+    // Enqueue the sharing packet BEFORE its paired active packet so bta_av_dup_audio_buf
+    // is guaranteed to find it ready the moment the main thread dequeues pkt.p_buf.
+    if (p_sharing != nullptr && btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+      while (fixed_queue_length(btif_a2dp_source_cb.tx_sharing_audio_queue) >=
+             btif_a2dp_source_dynamic_audio_buffer_size) {
+        void* p_old = fixed_queue_try_dequeue(btif_a2dp_source_cb.tx_sharing_audio_queue);
+        if (p_old != nullptr) {
+          osi_free(p_old);
+        }
+      }
+      fixed_queue_enqueue(btif_a2dp_source_cb.tx_sharing_audio_queue, p_sharing);
+    } else if (p_sharing != nullptr) {
+      osi_free(p_sharing);
+    }
+
+    btif_a2dp_source_cb.stats.tx_queue_total_frames += pkt.frames_n;
+    btif_a2dp_source_cb.stats.tx_queue_max_frames_per_packet =
+            std::max(pkt.frames_n, btif_a2dp_source_cb.stats.tx_queue_max_frames_per_packet);
+    fixed_queue_enqueue(btif_a2dp_source_cb.tx_audio_queue, pkt.p_buf);
+  }
+
+  s_sharing_tick.pass0_packets.clear();
+  s_sharing_tick.pass1_packets.clear();
 }
 
 /// Periodic task responsible for encoding the audio stream and forwarding
@@ -998,26 +1305,71 @@ static void btif_a2dp_source_audio_handle_timer(void) {
     previous_timestamp_us = timestamp_us;
   }
 
-  log::assert_that(btif_a2dp_source_cb.encoder_interface != nullptr,
+  const tA2DP_ENCODER_INTERFACE* encoder = btif_a2dp_source_cb.encoder_interface;
+  log::assert_that(encoder != nullptr,
                    "assert failed: btif_a2dp_source_cb.encoder_interface != nullptr");
 
 #ifdef __ANDROID__
   ATRACE_INT("btif TX queue", tx_queue_len);
 #endif
 
+  const bool sharing_active = btif_a2dp_sharing_is_active();
+
   // Sharing: the reported delay counts the lip sync hold, so a new hold (DeviceSettings mode or
   // slider, a new delay report) goes to the audio HAL now rather than at the next share
-  if (btif_a2dp_sharing_is_active() && btif_a2dp_sharing_update_hold()) {
+  if (sharing_active && btif_a2dp_sharing_update_hold()) {
     do_in_main_thread(base::BindOnce([]() {
       bluetooth::audio::a2dp::set_remote_delay(btif_av_get_audio_delay(A2dpType::kSource));
     }));
   }
 
-  if (btif_a2dp_source_cb.encoder_interface->set_transmit_queue_length != nullptr) {
+  // Per-headset Left/Right bud mute + Mono downmix mode during AudioShare.
+  int active_mode = A2DP_SHARING_CH_STEREO;
+  int sharing_mode = A2DP_SHARING_CH_STEREO;
+  if (sharing_active) {
+    active_mode = btif_a2dp_sharing_get_channel_mode(btif_av_source_active_peer());
+    sharing_mode = btif_a2dp_sharing_get_channel_mode(btif_a2dp_sharing_get_sharing_peer());
+  }
+
+  bool need_dual_encode =
+          sharing_active && (active_mode != sharing_mode) && (encoder->select_slot != nullptr);
+
+  if (need_dual_encode) {
+    if (!btif_a2dp_source_cb.sharing_slot_initialized) {
+      A2dpCodecConfig* a2dp_codec_config = bta_av_get_a2dp_current_codec();
+      if (a2dp_codec_config != nullptr) {
+        log::info("sharing: initializing slot 1 encoder (active_mode={}, sharing_mode={})",
+                  active_mode, sharing_mode);
+        encoder->select_slot(1);
+        encoder->encoder_init(&btif_a2dp_source_cb.encoder_peer_params, a2dp_codec_config,
+                              btif_a2dp_source_read_callback, btif_a2dp_source_enqueue_callback);
+        encoder->select_slot(0);
+        btif_a2dp_source_cb.sharing_slot_initialized = true;
+        btif_a2dp_source_cb.sharing_slot_needs_flush.store(false);
+        if (btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+          fixed_queue_flush(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+        }
+      } else {
+        need_dual_encode = false;
+      }
+    } else if (btif_a2dp_source_cb.sharing_slot_needs_flush.exchange(false)) {
+      encoder->select_slot(1);
+      encoder->feeding_flush();
+      encoder->select_slot(0);
+    }
+  } else if (btif_a2dp_source_cb.sharing_slot_initialized) {
+    log::info(
+            "sharing: cleaning up slot 1 encoder (sharing_active={}, active_mode={}, "
+            "sharing_mode={})",
+            sharing_active, active_mode, sharing_mode);
+    btif_a2dp_source_cleanup_sharing_slot();
+  }
+
+  if (encoder->set_transmit_queue_length != nullptr) {
     size_t congestion = tx_queue_len;
     // Sharing: the second sink's queue is downstream of tx_audio_queue, so a packet dropped for
     // either sink since the last tick is reported as a full queue
-    if (btif_a2dp_sharing_is_active()) {
+    if (sharing_active) {
       static uint32_t last_drop_count = 0;
       uint32_t drop_count = bta_av_sharing_drop_count();
       if (drop_count != last_drop_count) {
@@ -1025,10 +1377,32 @@ static void btif_a2dp_source_audio_handle_timer(void) {
         congestion = std::max<size_t>(congestion, MAX_OUTPUT_A2DP_FRAME_QUEUE_SZ);
       }
     }
-    btif_a2dp_source_cb.encoder_interface->set_transmit_queue_length(congestion);
+    if (encoder->select_slot != nullptr) {
+      encoder->select_slot(0);
+    }
+    encoder->set_transmit_queue_length(congestion);
+    if (need_dual_encode) {
+      encoder->select_slot(1);
+      encoder->set_transmit_queue_length(congestion);
+      encoder->select_slot(0);
+    }
   }
 
-  btif_a2dp_source_cb.encoder_interface->send_frames(timestamp_us);
+  s_sharing_tick.ResetForTick(need_dual_encode, active_mode, sharing_mode);
+
+  if (encoder->select_slot != nullptr) {
+    encoder->select_slot(0);
+  }
+  encoder->send_frames(timestamp_us);
+
+  if (need_dual_encode) {
+    s_sharing_tick.pass = 1;
+    encoder->select_slot(1);
+    encoder->send_frames(timestamp_us);
+    encoder->select_slot(0);
+    s_sharing_tick.pass = 0;
+    btif_a2dp_source_commit_dual_tick();
+  }
 
   bta_av_ci_src_data_ready(BTA_AV_CHNL_AUDIO);
   update_scheduling_stats(&btif_a2dp_source_cb.stats.tx_queue_enqueue_stats, stats_timestamp_us,
@@ -1042,6 +1416,25 @@ static uint32_t btif_a2dp_source_read_callback(uint8_t* p_buf, uint32_t len) {
     return 0;
   }
 
+  // Pass 1 (sharing sink): replay the exact raw Stereo PCM bytes captured in Pass 0 and apply
+  // sharing_mode in-place.
+  if (s_sharing_tick.dual_pass && s_sharing_tick.pass == 1) {
+    if (s_sharing_tick.replay_read_idx >= s_sharing_tick.read_sizes.size()) {
+      return 0;
+    }
+    uint32_t recorded = s_sharing_tick.read_sizes[s_sharing_tick.replay_read_idx++];
+    size_t available = s_sharing_tick.raw_pcm.size() - s_sharing_tick.replay_pcm_offset;
+    uint32_t to_copy =
+            std::min<uint32_t>(len, static_cast<uint32_t>(std::min<size_t>(recorded, available)));
+    if (to_copy > 0) {
+      std::memcpy(p_buf, s_sharing_tick.raw_pcm.data() + s_sharing_tick.replay_pcm_offset, to_copy);
+      apply_channel_mode_pcm(p_buf, to_copy, btif_a2dp_source_cb.pcm_bits_per_sample,
+                             btif_a2dp_source_cb.pcm_channel_count, s_sharing_tick.sharing_mode);
+    }
+    s_sharing_tick.replay_pcm_offset += std::min<size_t>(recorded, available);
+    return to_copy;
+  }
+
   uint32_t bytes_read = bluetooth::audio::a2dp::read(p_buf, len);
   log::verbose("wanted={} read={}", len, bytes_read);
 
@@ -1053,6 +1446,18 @@ static uint32_t btif_a2dp_source_read_callback(uint8_t* p_buf, uint32_t len) {
             bluetooth::common::time_get_os_boottime_us();
   }
 
+  if (s_sharing_tick.dual_pass) {
+    s_sharing_tick.read_sizes.push_back(bytes_read);
+    if (bytes_read > 0) {
+      s_sharing_tick.raw_pcm.insert(s_sharing_tick.raw_pcm.end(), p_buf, p_buf + bytes_read);
+    }
+  }
+
+  if (bytes_read > 0 && s_sharing_tick.active_mode != A2DP_SHARING_CH_STEREO) {
+    apply_channel_mode_pcm(p_buf, bytes_read, btif_a2dp_source_cb.pcm_bits_per_sample,
+                           btif_a2dp_source_cb.pcm_channel_count, s_sharing_tick.active_mode);
+  }
+
   return bytes_read;
 }
 
@@ -1060,6 +1465,20 @@ static uint32_t btif_a2dp_source_read_callback(uint8_t* p_buf, uint32_t len) {
 /// remote Bluetooth device. Runs on the source worker thread.
 static bool btif_a2dp_source_enqueue_callback(BT_HDR* p_buf, size_t frames_n,
                                               uint32_t /*bytes_read*/) {
+  if (s_sharing_tick.dual_pass) {
+    if (btif_a2dp_source_cb.tx_flush) {
+      log::verbose("tx suspended, discarded dual-pass frame");
+      osi_free(p_buf);
+      return false;
+    }
+    if (s_sharing_tick.pass == 0) {
+      s_sharing_tick.pass0_packets.push_back({p_buf, frames_n});
+    } else {
+      s_sharing_tick.pass1_packets.push_back(p_buf);
+    }
+    return true;
+  }
+
   uint64_t now_us = bluetooth::common::time_get_os_boottime_us();
 
   // Check if the transmission queue has been flushed.
@@ -1070,42 +1489,15 @@ static bool btif_a2dp_source_enqueue_callback(BT_HDR* p_buf, size_t frames_n,
             fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue);
     btif_a2dp_source_cb.stats.tx_queue_last_flushed_us = now_us;
     fixed_queue_flush(btif_a2dp_source_cb.tx_audio_queue, osi_free);
+    if (btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+      fixed_queue_flush(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+    }
 
     osi_free(p_buf);
     return false;
   }
 
-  // Check for TX queue overflow
-  // TODO: Using frames_n here is probably wrong: should be "+ 1" instead.
-  if (fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue) + frames_n >
-      btif_a2dp_source_dynamic_audio_buffer_size) {
-    log::warn("TX queue buffer size now={} adding={} max={}",
-              (uint32_t)fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue), (uint32_t)frames_n,
-              btif_a2dp_source_dynamic_audio_buffer_size);
-    // Keep track of drop-outs
-    btif_a2dp_source_cb.stats.tx_queue_dropouts++;
-    btif_a2dp_source_cb.stats.tx_queue_last_dropouts_us = now_us;
-
-    // Flush all queued buffers
-    size_t drop_n = fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue);
-    btif_a2dp_source_cb.stats.tx_queue_max_dropped_messages =
-            std::max(drop_n, btif_a2dp_source_cb.stats.tx_queue_max_dropped_messages);
-    int num_dropped_encoded_bytes = 0;
-    int num_dropped_encoded_frames = 0;
-    while (fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue)) {
-      btif_a2dp_source_cb.stats.tx_queue_total_dropped_messages++;
-      void* p_data = fixed_queue_try_dequeue(btif_a2dp_source_cb.tx_audio_queue);
-      if (p_data != nullptr) {
-        auto p_dropped_buf = static_cast<BT_HDR*>(p_data);
-        num_dropped_encoded_bytes += p_dropped_buf->len;
-        num_dropped_encoded_frames += p_dropped_buf->layer_specific;
-        osi_free(p_data);
-      }
-    }
-    bluetooth::metrics::LogMetricA2dpAudioOverrunEvent(
-            btif_av_source_active_peer(), btif_a2dp_source_cb.encoder_interval_ms, drop_n,
-            num_dropped_encoded_frames, num_dropped_encoded_bytes);
-  }
+  btif_a2dp_source_handle_tx_overflow(frames_n, now_us);
 
   // Update the statistics.
   btif_a2dp_source_cb.stats.tx_queue_total_frames += frames_n;
@@ -1127,12 +1519,18 @@ static void btif_a2dp_source_audio_tx_flush_event(void) {
 
   if (btif_a2dp_source_cb.encoder_interface != nullptr) {
     btif_a2dp_source_cb.encoder_interface->feeding_flush();
+    if (btif_a2dp_source_cb.sharing_slot_initialized) {
+      btif_a2dp_source_cb.sharing_slot_needs_flush.store(true);
+    }
   }
 
   btif_a2dp_source_cb.stats.tx_queue_total_flushed_messages +=
           fixed_queue_length(btif_a2dp_source_cb.tx_audio_queue);
   btif_a2dp_source_cb.stats.tx_queue_last_flushed_us = bluetooth::common::time_get_os_boottime_us();
   fixed_queue_flush(btif_a2dp_source_cb.tx_audio_queue, osi_free);
+  if (btif_a2dp_source_cb.tx_sharing_audio_queue != nullptr) {
+    fixed_queue_flush(btif_a2dp_source_cb.tx_sharing_audio_queue, osi_free);
+  }
 }
 
 static bool btif_a2dp_source_audio_tx_flush_req(void) {
@@ -1155,6 +1553,13 @@ BT_HDR* btif_a2dp_source_audio_readbuf(void) {
   }
 
   return p_buf;
+}
+
+BT_HDR* btif_a2dp_source_sharing_audio_readbuf(void) {
+  if (btif_a2dp_source_cb.tx_sharing_audio_queue == nullptr) {
+    return nullptr;
+  }
+  return (BT_HDR*)fixed_queue_try_dequeue(btif_a2dp_source_cb.tx_sharing_audio_queue);
 }
 
 static void update_scheduling_stats(SchedulingStats* stats, uint64_t now_us,

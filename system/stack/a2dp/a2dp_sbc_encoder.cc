@@ -123,7 +123,14 @@ typedef struct {
   bool hd;
 } tA2DP_SBC_ENCODER_CB;
 
-static tA2DP_SBC_ENCODER_CB a2dp_sbc_encoder_cb;
+static constexpr int kMaxSbcEncoderSlots = 2;
+static tA2DP_SBC_ENCODER_CB a2dp_sbc_encoder_cbs[kMaxSbcEncoderSlots];
+static int a2dp_sbc_encoder_slot = 0;
+#define a2dp_sbc_encoder_cb (a2dp_sbc_encoder_cbs[a2dp_sbc_encoder_slot])
+
+void a2dp_sbc_encoder_select_slot(int slot) {
+  a2dp_sbc_encoder_slot = (slot >= 0 && slot < kMaxSbcEncoderSlots) ? slot : 0;
+}
 
 static void a2dp_sbc_encoder_update(A2dpCodecConfig* a2dp_codec_config, bool* p_restart_input,
                                     bool* p_restart_output, bool* p_config_updated);
@@ -155,6 +162,18 @@ void a2dp_sbc_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params,
   bool restart_output = false;
   bool config_updated = false;
   a2dp_sbc_encoder_update(a2dp_codec_config, &restart_input, &restart_output, &config_updated);
+
+  if (a2dp_sbc_encoder_slot == 1) {
+    a2dp_sbc_encoder_cbs[1].feeding_state = a2dp_sbc_encoder_cbs[0].feeding_state;
+    if (a2dp_sbc_encoder_cbs[0].feeding_state.aa_feed_residue > 0) {
+      size_t copy_bytes = static_cast<size_t>(a2dp_sbc_encoder_cbs[0].feeding_state.aa_feed_residue);
+      if (copy_bytes > sizeof(a2dp_sbc_encoder_cbs[1].pcmBuffer)) {
+        copy_bytes = sizeof(a2dp_sbc_encoder_cbs[1].pcmBuffer);
+      }
+      memcpy(a2dp_sbc_encoder_cbs[1].pcmBuffer, a2dp_sbc_encoder_cbs[0].pcmBuffer, copy_bytes);
+    }
+    a2dp_sbc_encoder_cbs[1].timestamp = a2dp_sbc_encoder_cbs[0].timestamp;
+  }
 }
 
 // Update the A2DP SBC encoder.
@@ -366,7 +385,7 @@ void a2dp_sbc_feeding_flush(void) {
 
 uint64_t a2dp_sbc_get_encoder_interval_ms(void) { return A2DP_SBC_ENCODER_INTERVAL_MS; }
 
-int a2dp_sbc_get_effective_frame_size() { return a2dp_sbc_encoder_cb.TxAaMtuSize; }
+int a2dp_sbc_get_effective_frame_size() { return a2dp_sbc_encoder_cbs[0].TxAaMtuSize; }
 
 void a2dp_sbc_send_frames(uint64_t timestamp_us) {
   uint8_t nb_frame = 0;
@@ -567,8 +586,10 @@ static bool a2dp_sbc_read_feeding(uint32_t* bytes_read) {
   uint32_t src_samples;
   uint16_t bytes_needed = blocm_x_subband * p_encoder_params->s16NumOfChannels *
                           a2dp_sbc_encoder_cb.feeding_params.bits_per_sample / 8;
-  static uint16_t up_sampled_buffer[SBC_MAX_NUM_FRAME * SBC_MAX_NUM_OF_BLOCKS *
-                                    SBC_MAX_NUM_OF_CHANNELS * SBC_MAX_NUM_OF_SUBBANDS * 2];
+  static uint16_t up_sampled_buffer_slots[kMaxSbcEncoderSlots]
+                                         [SBC_MAX_NUM_FRAME * SBC_MAX_NUM_OF_BLOCKS *
+                                          SBC_MAX_NUM_OF_CHANNELS * SBC_MAX_NUM_OF_SUBBANDS * 2];
+  auto& up_sampled_buffer = up_sampled_buffer_slots[a2dp_sbc_encoder_slot];
   static uint16_t read_buffer[SBC_MAX_NUM_FRAME * SBC_MAX_NUM_OF_BLOCKS * SBC_MAX_NUM_OF_CHANNELS *
                               SBC_MAX_NUM_OF_SUBBANDS];
   uint32_t src_size_used;
@@ -854,13 +875,13 @@ static uint32_t a2dp_sbc_frame_length(void) {
 }
 
 uint32_t a2dp_sbc_get_bitrate() {
-  SBC_ENC_PARAMS* p_encoder_params = &a2dp_sbc_encoder_cb.sbc_encoder_params;
+  SBC_ENC_PARAMS* p_encoder_params = &a2dp_sbc_encoder_cbs[0].sbc_encoder_params;
   log::info("bit rate {}", p_encoder_params->u16BitRate);
   return p_encoder_params->u16BitRate * 1000;
 }
 
 void A2dpCodecConfigSbcSource::debug_codec_dump(int fd) {
-  a2dp_sbc_encoder_stats_t* stats = &a2dp_sbc_encoder_cb.stats;
+  a2dp_sbc_encoder_stats_t* stats = &a2dp_sbc_encoder_cbs[0].stats;
 
   A2dpCodecConfig::debug_codec_dump(fd);
 

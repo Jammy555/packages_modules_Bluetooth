@@ -107,7 +107,14 @@ typedef struct {
   uint16_t clear_ticks;
 } tA2DP_AAC_ENCODER_CB;
 
-static tA2DP_AAC_ENCODER_CB a2dp_aac_encoder_cb;
+static constexpr int kMaxAacEncoderSlots = 2;
+static tA2DP_AAC_ENCODER_CB a2dp_aac_encoder_cbs[kMaxAacEncoderSlots];
+static int a2dp_aac_encoder_slot = 0;
+#define a2dp_aac_encoder_cb (a2dp_aac_encoder_cbs[a2dp_aac_encoder_slot])
+
+void a2dp_aac_encoder_select_slot(int slot) {
+  a2dp_aac_encoder_slot = (slot >= 0 && slot < kMaxAacEncoderSlots) ? slot : 0;
+}
 
 static uint32_t a2dp_aac_encoder_interval_ms = A2DP_AAC_ENCODER_INTERVAL_MS;
 
@@ -126,10 +133,13 @@ bool A2DP_LoadEncoderAac(void) {
 
 void A2DP_UnloadEncoderAac(void) {
   // Nothing to do - the library is statically linked
-  if (a2dp_aac_encoder_cb.has_aac_handle) {
-    aacEncClose(&a2dp_aac_encoder_cb.aac_handle);
+  for (int i = 0; i < kMaxAacEncoderSlots; i++) {
+    if (a2dp_aac_encoder_cbs[i].has_aac_handle) {
+      aacEncClose(&a2dp_aac_encoder_cbs[i].aac_handle);
+    }
+    memset(&a2dp_aac_encoder_cbs[i], 0, sizeof(a2dp_aac_encoder_cbs[i]));
   }
-  memset(&a2dp_aac_encoder_cb, 0, sizeof(a2dp_aac_encoder_cb));
+  a2dp_aac_encoder_slot = 0;
 }
 
 void a2dp_aac_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params,
@@ -156,6 +166,11 @@ void a2dp_aac_encoder_init(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params,
   bool restart_output = false;
   bool config_updated = false;
   a2dp_aac_encoder_update(a2dp_codec_config, &restart_input, &restart_output, &config_updated);
+
+  if (a2dp_aac_encoder_slot == 1) {
+    a2dp_aac_encoder_cbs[1].aac_feeding_state = a2dp_aac_encoder_cbs[0].aac_feeding_state;
+    a2dp_aac_encoder_cbs[1].timestamp = a2dp_aac_encoder_cbs[0].timestamp;
+  }
 }
 
 // Update the A2DP AAC encoder.
@@ -421,7 +436,13 @@ void a2dp_aac_set_transmit_queue_length(size_t transmit_queue_length) {
   constexpr uint8_t kMaxLevel = 3;
   constexpr int kLevelBitrate[kMaxLevel + 1] = {0, 128000, 96000, 64000};
 
-  if (transmit_queue_length >= kCongestedQueue) {
+  if (a2dp_aac_encoder_slot == 1) {
+    uint8_t target_level = a2dp_aac_encoder_cbs[0].congestion_level;
+    if (cb.congestion_level == target_level) {
+      return;
+    }
+    cb.congestion_level = target_level;
+  } else if (transmit_queue_length >= kCongestedQueue) {
     cb.clear_ticks = 0;
     // A drop (reported as a full queue) steps down at once
     if (transmit_queue_length < 2 * kCongestedQueue && ++cb.congested_ticks < kCongestedTicks) {
@@ -501,7 +522,7 @@ void a2dp_aac_feeding_flush(void) { a2dp_aac_encoder_cb.aac_feeding_state.counte
 
 uint64_t a2dp_aac_get_encoder_interval_ms(void) { return a2dp_aac_encoder_interval_ms; }
 
-int a2dp_aac_get_effective_frame_size() { return a2dp_aac_encoder_cb.TxAaMtuSize; }
+int a2dp_aac_get_effective_frame_size() { return a2dp_aac_encoder_cbs[0].TxAaMtuSize; }
 
 void a2dp_aac_send_frames(uint64_t timestamp_us) {
   uint8_t nb_frame = 0;
@@ -730,7 +751,7 @@ static uint16_t adjust_effective_mtu(const tA2DP_ENCODER_INIT_PEER_PARAMS& peer_
 }
 
 void A2dpCodecConfigAacSource::debug_codec_dump(int fd) {
-  a2dp_aac_encoder_stats_t* stats = &a2dp_aac_encoder_cb.stats;
+  a2dp_aac_encoder_stats_t* stats = &a2dp_aac_encoder_cbs[0].stats;
 
   A2dpCodecConfig::debug_codec_dump(fd);
 

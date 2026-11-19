@@ -107,7 +107,8 @@ static const tA2DP_ENCODER_INTERFACE a2dp_encoder_interface_aptx_adaptive = {
         a2dp_vendor_aptx_adaptive_get_encoder_interval_ms,
         a2dp_vendor_aptx_adaptive_get_effective_frame_size,
         a2dp_vendor_aptx_adaptive_send_frames,
-        nullptr  // set_transmit_queue_length
+        nullptr,  // set_transmit_queue_length
+        nullptr   // select_slot
 };
 
 // Builds the aptX-adaptive Media Codec Capabilities byte sequence beginning

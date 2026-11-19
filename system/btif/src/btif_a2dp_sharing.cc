@@ -83,6 +83,21 @@ static int latency_adjust_ms(const RawAddress& addr) {
     return std::clamp(osi_property_get_int32(name, 0), 0, 500);
 }
 
+int btif_a2dp_sharing_get_channel_mode(const RawAddress& bd_addr) {
+    if (bd_addr.IsEmpty()) {
+        return A2DP_SHARING_CH_STEREO;
+    }
+    char name[PROPERTY_VALUE_MAX] = {};
+    snprintf(name, sizeof(name), "persist.bluetooth.a2dp_sharing.ch.%02X%02X%02X%02X%02X%02X",
+             bd_addr.address[0], bd_addr.address[1], bd_addr.address[2], bd_addr.address[3],
+             bd_addr.address[4], bd_addr.address[5]);
+    int mode = osi_property_get_int32(name, A2DP_SHARING_CH_STEREO);
+    if (mode != A2DP_SHARING_CH_LEFT_ONLY && mode != A2DP_SHARING_CH_RIGHT_ONLY) {
+        return A2DP_SHARING_CH_STEREO;
+    }
+    return mode;
+}
+
 bool btif_a2dp_sharing_update_hold(void) {
     int hold = 0;
     int audio_delay = 0;

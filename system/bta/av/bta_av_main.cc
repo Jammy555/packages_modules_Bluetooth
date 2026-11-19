@@ -55,10 +55,15 @@
 #include "btif/avrcp/avrcp_service.h"
 #include "btif/include/btif_av.h"
 #include "btif/include/btif_a2dp_sharing.h"
+#include "btif/include/btif_a2dp_source.h"
 
 // Weak default definitions in case stack is compiled in isolated tests without btif
 __attribute__((weak)) bool btif_a2dp_sharing_is_active(void) { return false; }
+__attribute__((weak)) bool btif_a2dp_sharing_is_sharing_peer(const RawAddress& /* bd_addr */) {
+  return false;
+}
 __attribute__((weak)) int btif_a2dp_sharing_hold_ms(void) { return 0; }
+__attribute__((weak)) BT_HDR* btif_a2dp_source_sharing_audio_readbuf(void) { return nullptr; }
 
 #include "btif/include/btif_av_co.h"
 #include "btif/include/btif_config.h"
@@ -1032,8 +1037,20 @@ void bta_av_sharing_count_drop(void) { sharing_drop_count++; }
 size_t bta_av_sharing_queue_cap(void) { return 6 + std::abs(btif_a2dp_sharing_hold_ms()) / 5; }
 
 void bta_av_dup_audio_buf(tBTA_AV_SCB* p_scb, BT_HDR* p_buf) {
+  if (p_buf == NULL) {
+    return;
+  }
+
+  // Dequeue the paired sharing-sink packet in 1:1 lockstep with tx_audio_queue when sharing is
+  // active (non-null only when active & sharing sinks use different L/R channel modes).
+  BT_HDR* p_sharing =
+          btif_a2dp_sharing_is_active() ? btif_a2dp_source_sharing_audio_readbuf() : nullptr;
+
   /* Test whether there is more than one audio channel connected */
-  if ((p_buf == NULL) || (bta_av_cb.audio_open_cnt < 2)) {
+  if (bta_av_cb.audio_open_cnt < 2) {
+    if (p_sharing != nullptr) {
+      osi_free(p_sharing);
+    }
     return;
   }
 
@@ -1075,8 +1092,25 @@ void bta_av_dup_audio_buf(tBTA_AV_SCB* p_scb, BT_HDR* p_buf) {
     }
 
     /* Enqueue the data */
-    BT_HDR* p_new = (BT_HDR*)osi_malloc(copy_size);
-    memcpy(p_new, p_buf, copy_size);
+    BT_HDR* p_new = nullptr;
+    if (p_sharing != nullptr && btif_a2dp_sharing_is_sharing_peer(p_scbi->PeerAddress())) {
+      if (p_sharing->offset >= 4 &&
+          A2DP_BuildCodecHeader(p_scbi->cfg.codec_info, p_sharing, p_sharing->layer_specific)) {
+        // Preserve exact RTP timestamp from p_buf for AVDT write & lip-sync hold calculations.
+        *reinterpret_cast<uint32_t*>(p_sharing + 1) = *reinterpret_cast<uint32_t*>(p_buf + 1);
+        p_new = p_sharing;
+        p_sharing = nullptr;
+      } else {
+        log::warn("sharing: failed to build codec header for {}, falling back to copy",
+                  p_scbi->PeerAddress());
+        osi_free(p_sharing);
+        p_sharing = nullptr;
+      }
+    }
+    if (p_new == nullptr) {
+      p_new = (BT_HDR*)osi_malloc(copy_size);
+      memcpy(p_new, p_buf, copy_size);
+    }
     list_append(p_scbi->a2dp_list, p_new);
 
     uint16_t max_queue_size = p_bta_av_cfg->audio_mqs;
@@ -1096,6 +1130,10 @@ void bta_av_dup_audio_buf(tBTA_AV_SCB* p_scb, BT_HDR* p_buf) {
       list_remove(p_scbi->a2dp_list, p_buf_drop);
       osi_free(p_buf_drop);
     }
+  }
+
+  if (p_sharing != nullptr) {
+    osi_free(p_sharing);
   }
 }
 

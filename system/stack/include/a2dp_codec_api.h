@@ -518,6 +518,10 @@ typedef struct {
 
   // Set transmit queue length for the A2DP encoder.
   void (*set_transmit_queue_length)(size_t transmit_queue_length);
+
+  // Select the active encoder slot (0 = primary/active peer, 1 = sharing peer).
+  // Optional: nullptr if dual-slot encoding is not supported by this encoder.
+  void (*select_slot)(int slot);
 } tA2DP_ENCODER_INTERFACE;
 
 // Prototype for a callback to receive decoded audio data from a
