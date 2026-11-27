@@ -18,16 +18,24 @@
 
 #include "codec_status_aidl.h"
 
+#include <aidl/android/hardware/bluetooth/audio/AptxAdaptiveCapabilities.h>
+#include <aidl/android/hardware/bluetooth/audio/AptxAdaptiveChannelMode.h>
+#include <aidl/android/hardware/bluetooth/audio/AptxAdaptiveConfiguration.h>
+#include <aidl/android/hardware/bluetooth/audio/AptxAdaptiveInputMode.h>
+#include <aidl/android/hardware/bluetooth/audio/AptxMode.h>
 #include <bluetooth/log.h>
 
 #include <unordered_set>
 #include <vector>
 
 #include "a2dp_aac_constants.h"
+#include "a2dp_encoding_aidl.h"
 #include "a2dp_sbc_constants.h"
+#include "a2dp_vendor_aptx_adaptive.h"
 #include "a2dp_vendor_aptx_constants.h"
 #include "a2dp_vendor_aptx_hd_constants.h"
 #include "a2dp_vendor_ldac_constants.h"
+#include "avdt_api.h"
 #include "bta/include/bta_av_api.h"
 #include "client_interface_aidl.h"
 
@@ -36,8 +44,13 @@ namespace bluetooth::audio::aidl::a2dp::codec {
 using ::aidl::android::hardware::bluetooth::audio::AacCapabilities;
 using ::aidl::android::hardware::bluetooth::audio::AacConfiguration;
 using ::aidl::android::hardware::bluetooth::audio::AacObjectType;
+using ::aidl::android::hardware::bluetooth::audio::AptxAdaptiveCapabilities;
+using ::aidl::android::hardware::bluetooth::audio::AptxAdaptiveChannelMode;
+using ::aidl::android::hardware::bluetooth::audio::AptxAdaptiveConfiguration;
+using ::aidl::android::hardware::bluetooth::audio::AptxAdaptiveInputMode;
 using ::aidl::android::hardware::bluetooth::audio::AptxCapabilities;
 using ::aidl::android::hardware::bluetooth::audio::AptxConfiguration;
+using ::aidl::android::hardware::bluetooth::audio::AptxMode;
 using ::aidl::android::hardware::bluetooth::audio::AudioCapabilities;
 using ::aidl::android::hardware::bluetooth::audio::ChannelMode;
 using ::aidl::android::hardware::bluetooth::audio::CodecCapabilities;
@@ -194,6 +207,18 @@ bool opus_offloading_capability_match(const std::optional<OpusCapabilities>& opu
   return true;
 }
 
+bool aptx_adaptive_offloading_capability_match(const AptxAdaptiveCapabilities& capability,
+                                               const AptxAdaptiveConfiguration& config) {
+  if (!ContainedInVector(capability.sampleRateHz, config.sampleRateHz) ||
+      !ContainedInVector(capability.bitsPerSample, config.bitsPerSample) ||
+      !ContainedInVector(capability.channelMode, config.channelMode)) {
+    log::warn("software codec={} capability={}", config.toString(), capability.toString());
+    return false;
+  }
+  log::info("offloading codec={} capability={}", config.toString(), capability.toString());
+  return true;
+}
+
 /***
  * Check whether this codec is supported by the audio HAL and is allowed to
  * use by preference of framework / Bluetooth SoC / runtime property.
@@ -224,6 +249,14 @@ bool IsCodecOffloadingEnabled(const CodecConfiguration& codec_config) {
                                        .get<CodecCapabilities::Capabilities::aptxCapabilities>();
         auto aptx_config = codec_config.config.get<CodecConfiguration::CodecSpecific::aptxConfig>();
         return aptx_offloading_capability_match(aptx_capability, aptx_config);
+      }
+      case CodecType::APTX_ADAPTIVE: {
+        auto aptx_ad_capability =
+                codec_capability.capabilities
+                        .get<CodecCapabilities::Capabilities::aptxAdaptiveCapabilities>();
+        auto aptx_ad_config =
+                codec_config.config.get<CodecConfiguration::CodecSpecific::aptxAdaptiveConfig>();
+        return aptx_adaptive_offloading_capability_match(aptx_ad_capability, aptx_ad_config);
       }
       case CodecType::LDAC: {
         auto ldac_capability = codec_capability.capabilities
@@ -392,6 +425,23 @@ bool A2dpAacToHalConfig(const ahal_codec_configuration& config, CodecConfigurati
     return false;
   }
   codec_config->config.set<CodecConfiguration::CodecSpecific::aacConfig>(aac_config);
+
+  // Qualcomm hardware offload AAC bitrate clamp:
+  // In Hexagon DSP offload, prevent the AAC encoder from targeting a bitrate whose frames
+  // exceed the peer MTU (fixes chopping/gaps on 2 Mbps EDR links).
+  if (aac_config.sampleRateHz > 0 && codec_config->peerMtu > 0) {
+    uint32_t effective_payload_mtu = static_cast<uint32_t>(codec_config->peerMtu);
+    if (effective_payload_mtu > 12 && effective_payload_mtu > MAX_2MBPS_AVDTP_MTU) {
+      effective_payload_mtu -= 12;
+    }
+    uint64_t max_safe_bitrate =
+            (static_cast<uint64_t>(effective_payload_mtu) * 8 * aac_config.sampleRateHz) / 1024;
+    if (static_cast<uint64_t>(codec_config->encodedAudioBitrate) > max_safe_bitrate) {
+      log::info("Clamping AAC hardware bitrate from {} to max safe bitrate {} (peer_mtu={})",
+                codec_config->encodedAudioBitrate, max_safe_bitrate, codec_config->peerMtu);
+      codec_config->encodedAudioBitrate = static_cast<int32_t>(max_safe_bitrate);
+    }
+  }
   return true;
 }
 
@@ -469,6 +519,11 @@ bool A2dpLdacToHalConfig(const ahal_codec_configuration& config, CodecConfigurat
         break;
     }
   }
+  // The DSP's ABR starts at 990 kbps and never steps down here, overflowing the
+  // controller; run offloaded ABR at Standard quality (660/606 kbps) instead.
+  if (ldac_quality == A2DP_LDAC_QUALITY_ABR_OFFLOAD) {
+    ldac_quality = A2DP_LDAC_QUALITY_MID;
+  }
   switch (ldac_quality) {
     case A2DP_LDAC_QUALITY_HIGH:
       ldac_config.qualityIndex = LdacQualityIndex::HIGH;
@@ -531,6 +586,78 @@ bool A2dpOpusToHalConfig(const ahal_codec_configuration& config, CodecConfigurat
   return true;
 }
 
+bool A2dpAptxAdaptiveToHalConfig(const ahal_codec_configuration& config,
+                                CodecConfiguration* codec_config) {
+  if (config.codec_config.codec_type != BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE) {
+    return false;
+  }
+  tA2DP_APTX_ADAPTIVE_CIE cie;
+  if (!A2DP_GetAptxAdaptiveCIE(config.codec_specific_information_elements, &cie)) {
+    log::error("cannot parse the aptX-adaptive configuration");
+    return false;
+  }
+
+  codec_config->codecType = CodecType::APTX_ADAPTIVE;
+  AptxAdaptiveConfiguration aptx_ad_config = {};
+  aptx_ad_config.sampleRateHz = A2dpCodecToHalSampleRate(config.codec_config);
+  if (aptx_ad_config.sampleRateHz <= 0) {
+    log::error("Unknown aptX-adaptive sample_rate={}", config.codec_config.sample_rate);
+    return false;
+  }
+  aptx_ad_config.bitsPerSample = A2dpCodecToHalBitsPerSample(config.codec_config);
+  if (aptx_ad_config.bitsPerSample <= 0) {
+    log::error("Unknown aptX-adaptive bits_per_sample={}", config.codec_config.bits_per_sample);
+    return false;
+  }
+  switch (cie.channelMode) {
+    case A2DP_APTX_ADAPTIVE_CHANNELS_MONO:
+      aptx_ad_config.channelMode = AptxAdaptiveChannelMode::MONO;
+      break;
+    case A2DP_APTX_ADAPTIVE_CHANNELS_STEREO:
+    case A2DP_APTX_ADAPTIVE_CHANNELS_JOINT_STEREO:
+      aptx_ad_config.channelMode = AptxAdaptiveChannelMode::JOINT_STEREO;
+      break;
+    case A2DP_APTX_ADAPTIVE_CHANNELS_TWS_MONO:
+      aptx_ad_config.channelMode = AptxAdaptiveChannelMode::DUAL_MONO;
+      break;
+    case A2DP_APTX_ADAPTIVE_CHANNELS_TWS_STEREO:
+    case A2DP_APTX_ADAPTIVE_CHANNELS_TWS_PLUS:
+      aptx_ad_config.channelMode = AptxAdaptiveChannelMode::TWS_STEREO;
+      break;
+    default:
+      log::error("Unknown aptX-adaptive channel_mode=0x{:02x}", cie.channelMode);
+      return false;
+  }
+  aptx_ad_config.aptxMode = static_cast<AptxMode>(::bluetooth::audio::aidl::a2dp::get_aptx_mode());
+  aptx_ad_config.sinkBufferingMs = {20, 50, 20, 50, 20, 50};
+  aptx_ad_config.ttp = {
+          static_cast<int8_t>(cie.aptx_data.ttp_ll_0),
+          static_cast<int8_t>(cie.aptx_data.ttp_ll_1),
+          static_cast<int8_t>(cie.aptx_data.ttp_hq_0),
+          static_cast<int8_t>(cie.aptx_data.ttp_hq_1),
+          static_cast<int8_t>(cie.aptx_data.ttp_tws_0),
+          static_cast<int8_t>(cie.aptx_data.ttp_tws_1),
+  };
+  aptx_ad_config.inputMode = AptxAdaptiveInputMode::STEREO;
+  aptx_ad_config.inputFadeDurationMs = 0xff;
+  uint32_t features = cie.aptx_data.aptx_adaptive_sup_features;
+  aptx_ad_config.aptxAdaptiveConfigStream = {
+          cie.aptx_data.cap_ext_ver_num,
+          static_cast<uint8_t>(features & 0xFF),
+          static_cast<uint8_t>((features >> 8) & 0xFF),
+          static_cast<uint8_t>((features >> 16) & 0xFF),
+          static_cast<uint8_t>((features >> 24) & 0xFF),
+          cie.aptx_data.first_setup_pref,
+          cie.aptx_data.second_setup_pref,
+          cie.aptx_data.third_setup_pref,
+          cie.aptx_data.fourth_setup_pref,
+          cie.aptx_data.eoc0,
+          cie.aptx_data.eoc1,
+  };
+  codec_config->config.set<CodecConfiguration::CodecSpecific::aptxAdaptiveConfig>(aptx_ad_config);
+  return true;
+}
+
 }  // namespace
 
 bool UpdateOffloadingCapabilities(
@@ -559,8 +686,7 @@ bool UpdateOffloadingCapabilities(
         log::warn("Ignore source codec_type={}, not implemented", preference.codec_type);
         break;
       case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
-        log::warn("Ignore source codec_type={}, offloaded by the QTI HAL only",
-                  preference.codec_type);
+        codec_type_set.insert(CodecType::APTX_ADAPTIVE);
         break;
       case BTAV_A2DP_CODEC_INDEX_SOURCE_OPUS:
         codec_type_set.insert(CodecType::OPUS);
@@ -633,6 +759,10 @@ bool getHalCodecConfiguration(const ahal_codec_configuration& config,
 
     case BTAV_A2DP_CODEC_INDEX_SOURCE_LDAC:
       return A2dpLdacToHalConfig(config, codec_configuration) &&
+             IsCodecOffloadingEnabled(*codec_configuration);
+
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
+      return A2dpAptxAdaptiveToHalConfig(config, codec_configuration) &&
              IsCodecOffloadingEnabled(*codec_configuration);
 
     case BTAV_A2DP_CODEC_INDEX_SOURCE_OPUS:

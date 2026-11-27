@@ -902,6 +902,13 @@ static void btif_a2dp_source_setup_codec(const RawAddress& peer_address) {
           peak_bandwidth = (is_44k ? 606000 : 660000) / 8;
         }
         break;
+      case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5:
+      case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3:
+        if ((codec_config.codec_specific_1 & 0xC000) == 0x8000 &&
+            (codec_config.codec_specific_1 & 0xFF) != 9) {
+          peak_bandwidth = a2dp_codec_config->getTrackBitRate() / 8;
+        }
+        break;
       default:  // aptX Adaptive and the rest adapt
         break;
     }

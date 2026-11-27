@@ -202,6 +202,12 @@ void LogA2dpSessionReported(const hci::Address& address, const A2dpSession& sess
     case BTAV_A2DP_CODEC_INDEX_SOURCE_OPUS:
       codec_id = a2dp::CodecId::OPUS;
       break;
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5:
+      codec_id = a2dp::CodecId::LHDCV5;
+      break;
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3:
+      codec_id = a2dp::CodecId::LHDCV3;
+      break;
     default:
       return;
   }

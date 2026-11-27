@@ -17,9 +17,11 @@
 
 #include "a2dp_encoding_aidl.h"
 
+#include <base/functional/bind.h>
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
 
+#include <atomic>
 #include <vector>
 
 #include "a2dp_encoding_aidl_utils.h"
@@ -27,6 +29,8 @@
 #include "audio_aidl_interfaces.h"
 #include "client_interface_aidl.h"
 #include "codec_status_aidl.h"
+#include "stack/include/btm_client_interface.h"
+#include "stack/include/main_thread.h"
 #include "transport_instance.h"
 
 typedef enum {
@@ -240,6 +244,37 @@ uint16_t remote_delay = 0;
 
 bool is_low_latency_mode_allowed = false;
 
+// aptX Adaptive encoder mode (btif_av.h APTX_HQ / APTX_LL)
+constexpr uint16_t kAptxModeHq = 0x1000;
+constexpr uint16_t kAptxModeLl = 0x2000;
+constexpr uint16_t kAptxModeMask = 0x3000;
+std::atomic<uint16_t> aptx_mode{kAptxModeHq};
+
+bool aptx_adaptive_offload = false;
+
+// Qualcomm A2DP vendor command (HCI_VSQC_CONTROLLER_A2DP_OPCODE), sub-opcode
+// VS_QHCI_ENCODER_MODE_CHANGE with one BTA_AV_ENCODER_MODE_CHANGE_ID sub-band
+constexpr uint16_t kVscA2dpOpcode = 0x000A;
+constexpr uint8_t kVscEncoderModeChange = 0x13;
+constexpr uint8_t kEncoderModeChangeId = 5;
+
+void aptx_mode_vsc_cb(tBTM_VSC_CMPL* p) {
+  log::info("aptX Adaptive mode change status=0x{:02x}",
+            p->param_len > 0 ? p->p_param_buf[0] : 0xff);
+}
+
+void send_aptx_mode(uint16_t mode) {
+  log::info("aptX Adaptive mode 0x{:04x} to the controller", mode);
+  uint8_t param[] = {kVscEncoderModeChange,
+                     1,  // number of sub-bands
+                     kEncoderModeChangeId,
+                     sizeof(mode),
+                     static_cast<uint8_t>(mode & 0xff),
+                     static_cast<uint8_t>(mode >> 8)};
+  get_btm_client_interface().vendor.BTM_VendorSpecificCommand(kVscA2dpOpcode, sizeof(param), param,
+                                                              aptx_mode_vsc_cb);
+}
+
 }  // namespace
 
 bool update_codec_offloading_capabilities(
@@ -357,6 +392,7 @@ void cleanup() {
 
   stream_callbacks_ = &null_stream_callbacks_;
   remote_delay = 0;
+  aptx_adaptive_offload = false;
 }
 
 // Set up the codec into BluetoothAudio HAL
@@ -366,8 +402,11 @@ bool setup_codec(const ahal_codec_configuration& config) {
     return false;
   }
 
-  // Without an offload session (software-only init) every codec takes the software path.
-  if (offloading_hal_interface != nullptr && provider::supports_codec(config.codec_config.codec_type)) {
+  bool sharing_active = osi_property_get_bool("bluetooth.a2dp_sharing.active", false);
+
+  // Without an offload session (or while Dual A2DP sharing is active) codecs take the software path.
+  if (!sharing_active && offloading_hal_interface != nullptr &&
+      provider::supports_codec(config.codec_config.codec_type)) {
     // The codec is supported in the provider info (AIDL v4).
     // In this case, the codec is offloaded, and the configuration passed
     // as A2dpStreamConfiguration to the UpdateAudioConfig() interface
@@ -404,6 +443,7 @@ bool setup_codec(const ahal_codec_configuration& config) {
       active_hal_interface = offloading_hal_interface;
     }
 
+    aptx_adaptive_offload = false;
     return active_hal_interface->UpdateAudioConfig(AudioConfiguration(a2dp_stream_configuration));
   }
 
@@ -414,7 +454,8 @@ bool setup_codec(const ahal_codec_configuration& config) {
 
   // Compute the codec configuration for the hardware encoding session and
   // check if the parameters are supported.
-  if (offloading_hal_interface != nullptr && getHalCodecConfiguration(config, &codec_config)) {
+  if (!sharing_active && offloading_hal_interface != nullptr &&
+      getHalCodecConfiguration(config, &codec_config)) {
     if (!is_hal_offloading()) {
       log::info("Switching BluetoothAudio HAL to Hardware");
       end_session();
@@ -422,6 +463,8 @@ bool setup_codec(const ahal_codec_configuration& config) {
     }
 
     audio_config.set<AudioConfiguration::a2dpConfig>(codec_config);
+    aptx_adaptive_offload =
+            config.codec_config.codec_type == BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE;
     return active_hal_interface->UpdateAudioConfig(audio_config);
   }
 
@@ -433,6 +476,7 @@ bool setup_codec(const ahal_codec_configuration& config) {
       end_session();
       active_hal_interface = software_hal_interface;
     }
+    aptx_adaptive_offload = false;
     audio_config.set<AudioConfiguration::pcmConfig>(pcm_config);
     return active_hal_interface->UpdateAudioConfig(audio_config);
   }
@@ -478,6 +522,9 @@ void ack_stream_started(Status ack) {
   auto pending_cmd = a2dp_sink->GetPendingCmd();
   if (pending_cmd == A2DP_CTRL_CMD_START) {
     active_hal_interface->StreamStarted(ack);
+    if (ack == Status::SUCCESS && aptx_adaptive_offload) {
+      send_aptx_mode(aptx_mode);
+    }
   } else {
     log::warn("pending={} ignore result={}", pending_cmd, ack);
     return;
@@ -547,6 +594,27 @@ void set_low_latency_mode_allowed(bool allowed) {
   }
   active_hal_interface->SetAllowedLatencyModes(latency_modes);
 }
+
+void set_aptx_mode(uint16_t mode) {
+  mode &= kAptxModeMask;
+  if (mode != kAptxModeHq && mode != kAptxModeLl) {
+    log::warn("unsupported aptX Adaptive mode 0x{:04x}", mode);
+    return;
+  }
+  do_in_main_thread(base::BindOnce(
+          [](uint16_t mode) {
+            if (aptx_mode.exchange(mode) == mode) {
+              return;
+            }
+            log::info("aptX Adaptive mode 0x{:04x}", mode);
+            if (aptx_adaptive_offload) {
+              send_aptx_mode(mode);
+            }
+          },
+          mode));
+}
+
+uint16_t get_aptx_mode() { return aptx_mode; }
 
 /***
  * Lookup the codec info in the list of supported offloaded sink codecs.

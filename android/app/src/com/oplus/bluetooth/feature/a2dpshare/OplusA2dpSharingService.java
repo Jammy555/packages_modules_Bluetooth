@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
+import android.bluetooth.BluetoothCodecType;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
 import android.content.AttributionSource;
@@ -61,11 +62,21 @@ public class OplusA2dpSharingService extends Service {
 
     // Marks a codec config set by sharing (also how a snapshot recognizes it)
     private static final int SHARING_CODEC_PRIORITY = 1000000;
-    // auto (default), ldac, aptx_hd, aptx, aac or sbc; written by DeviceSettings
+    // Native BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5 / LHDCV3 (company ID 0x053A)
+    private static final int CODEC_TYPE_LHDCV5 = 8;
+    private static final int CODEC_TYPE_LHDCV3 = 9;
+    private static final BluetoothCodecType LHDCV5_CODEC_TYPE =
+            new BluetoothCodecType(CODEC_TYPE_LHDCV5, 0x4c35053affL, "LHDC V5");
+    private static final BluetoothCodecType LHDCV3_CODEC_TYPE =
+            new BluetoothCodecType(CODEC_TYPE_LHDCV3, 0x4c33053affL, "LHDC V3");
+
+    // auto (default), lhdcv5, lhdcv3, ldac, aptx_hd, aptx, aac or sbc; written by DeviceSettings
     private static final String PROP_SHARING_CODEC = "persist.bluetooth.a2dp_sharing.codec";
     // Best first. Both sinks decode the same packets, so only codecs with a software
-    // encoder can be shared (aptX Adaptive is offload-only).
+    // encoder can be shared (aptX Adaptive is offload-only; LHDC v5/v3 encode on CPU).
     private static final int[] SHARING_CODEC_ORDER = {
+        CODEC_TYPE_LHDCV5,
+        CODEC_TYPE_LHDCV3,
         BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC,
         BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX_HD,
         BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX,
@@ -75,6 +86,9 @@ public class OplusA2dpSharingService extends Service {
     // LDAC adaptive bit rate per sink, kept at 660 kbps or below by the encoder while sharing
     // (two 990 kbps streams don't fit the air time); steps down on congestion
     private static final long LDAC_SHARING_QUALITY = 1003L;
+    // LHDC v5/v3 max bit rate index capped at MID (500 kbps) while sharing; matches quality index
+    // 6 (0x8006) accepted by liblhdcv5BT_enc / liblhdcBT_enc.
+    private static final long LHDC_SHARING_QUALITY = 0x8006L;
     private static final ExecutorService sAsyncExecutor = Executors.newSingleThreadExecutor();
 
     private final RemoteCallbackList<IOplusA2dpSharingStateCallback> mStateCallbacks =
@@ -772,12 +786,30 @@ public class OplusA2dpSharingService extends Service {
 
     private static int codecTypeFromName(String name) {
         return switch (name) {
+            case "lhdcv5" -> CODEC_TYPE_LHDCV5;
+            case "lhdcv3" -> CODEC_TYPE_LHDCV3;
             case "ldac" -> BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC;
             case "aptx_hd" -> BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX_HD;
             case "aptx" -> BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX;
             case "aac" -> BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC;
             case "sbc" -> BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC;
             default -> -1;
+        };
+    }
+
+    private static BluetoothCodecType extendedCodecTypeFor(int type) {
+        return switch (type) {
+            case CODEC_TYPE_LHDCV5 -> LHDCV5_CODEC_TYPE;
+            case CODEC_TYPE_LHDCV3 -> LHDCV3_CODEC_TYPE;
+            default -> null;
+        };
+    }
+
+    private static long sharingCodecSpecific1(int type) {
+        return switch (type) {
+            case CODEC_TYPE_LHDCV5, CODEC_TYPE_LHDCV3 -> LHDC_SHARING_QUALITY;
+            case BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC -> LDAC_SHARING_QUALITY;
+            default -> 0L;
         };
     }
 
@@ -822,15 +854,19 @@ public class OplusA2dpSharingService extends Service {
             boolean stereo = (a.getChannelMode() & b.getChannelMode()
                     & BluetoothCodecConfig.CHANNEL_MODE_STEREO) != 0;
             if (sampleRate == 0 || bitsPerSample == 0 || !stereo) continue;
-            candidates.add(new BluetoothCodecConfig.Builder()
-                    .setCodecType(type)
+            BluetoothCodecConfig.Builder builder = new BluetoothCodecConfig.Builder()
                     .setCodecPriority(SHARING_CODEC_PRIORITY)
                     .setSampleRate(sampleRate)
                     .setBitsPerSample(bitsPerSample)
                     .setChannelMode(BluetoothCodecConfig.CHANNEL_MODE_STEREO)
-                    .setCodecSpecific1(type == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC
-                            ? LDAC_SHARING_QUALITY : 0L)
-                    .build());
+                    .setCodecSpecific1(sharingCodecSpecific1(type));
+            BluetoothCodecType extType = extendedCodecTypeFor(type);
+            if (extType != null) {
+                builder.setExtendedCodecType(extType);
+            } else {
+                builder.setCodecType(type);
+            }
+            candidates.add(builder.build());
         }
         return candidates;
     }
@@ -841,7 +877,7 @@ public class OplusA2dpSharingService extends Service {
                 && cur.getSampleRate() == want.getSampleRate()
                 && cur.getBitsPerSample() == want.getBitsPerSample()
                 && cur.getChannelMode() == want.getChannelMode()
-                && (want.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC
+                && (sharingCodecSpecific1(want.getCodecType()) == 0L
                         || cur.getCodecSpecific1() == want.getCodecSpecific1());
     }
 

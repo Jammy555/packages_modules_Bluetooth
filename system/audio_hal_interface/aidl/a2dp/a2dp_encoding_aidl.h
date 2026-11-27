@@ -86,6 +86,9 @@ void set_remote_delay(uint16_t delay_report);
  ***/
 void set_low_latency_mode_allowed(bool allowed);
 
+void set_aptx_mode(uint16_t aptx_mode);
+uint16_t get_aptx_mode();
+
 namespace provider {
 
 /***

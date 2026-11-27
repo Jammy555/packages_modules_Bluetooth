@@ -51,6 +51,11 @@ class A2dpCodecConfig {
     // SOURCE_CODEC_TYPE_INVALID), so the type is built with its vendor codec id 0xAD, company 0xD7.
     private static final BluetoothCodecType APTX_ADAPTIVE_CODEC_TYPE =
             new BluetoothCodecType(7, 0x00ad00d7ffL, "aptX-adaptive");
+    // Native BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5 / LHDCV3 (company ID 0x053A)
+    private static final BluetoothCodecType LHDCV5_CODEC_TYPE =
+            new BluetoothCodecType(8, 0x4c35053affL, "LHDC V5");
+    private static final BluetoothCodecType LHDCV3_CODEC_TYPE =
+            new BluetoothCodecType(9, 0x4c33053affL, "LHDC V3");
 
     private final BluetoothCodecConfig[] mCodecConfigPriorities;
     private @CodecPriority int mA2dpSourceCodecPrioritySbc =
@@ -66,6 +71,10 @@ class A2dpCodecConfig {
     private @CodecPriority int mA2dpSourceCodecPriorityOpus =
             BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT;
     private @CodecPriority int mA2dpSourceCodecPriorityAptxAdaptive =
+            BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT;
+    private @CodecPriority int mA2dpSourceCodecPriorityLhdcV5 =
+            BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT;
+    private @CodecPriority int mA2dpSourceCodecPriorityLhdcV3 =
             BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT;
 
     private BluetoothCodecConfig[] mCodecConfigOffloading = new BluetoothCodecConfig[0];
@@ -331,8 +340,17 @@ class A2dpCodecConfig {
             mA2dpSourceCodecPriorityAptxAdaptive = value;
         }
 
+        mA2dpSourceCodecPriorityLhdcV5 =
+                SystemProperties.getBoolean("persist.bluetooth.a2dp.lhdcv5", true)
+                        ? BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT
+                        : BluetoothCodecConfig.CODEC_PRIORITY_DISABLED;
+        mA2dpSourceCodecPriorityLhdcV3 =
+                SystemProperties.getBoolean("persist.bluetooth.a2dp.lhdc", true)
+                        ? BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT
+                        : BluetoothCodecConfig.CODEC_PRIORITY_DISABLED;
+
         BluetoothCodecConfig codecConfig;
-        BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[8];
+        BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[10];
         codecConfig =
                 new BluetoothCodecConfig.Builder()
                         .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC)
@@ -382,6 +400,18 @@ class A2dpCodecConfig {
                         .setCodecPriority(mA2dpSourceCodecPriorityAptxAdaptive)
                         .build();
         codecConfigArray[7] = codecConfig;
+        codecConfig =
+                new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(LHDCV5_CODEC_TYPE)
+                        .setCodecPriority(mA2dpSourceCodecPriorityLhdcV5)
+                        .build();
+        codecConfigArray[8] = codecConfig;
+        codecConfig =
+                new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(LHDCV3_CODEC_TYPE)
+                        .setCodecPriority(mA2dpSourceCodecPriorityLhdcV3)
+                        .build();
+        codecConfigArray[9] = codecConfig;
 
         return codecConfigArray;
     }
