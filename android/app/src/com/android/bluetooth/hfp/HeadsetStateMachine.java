@@ -1168,6 +1168,9 @@ class HeadsetStateMachine extends StateMachine {
                         default -> stateLogE("Unknown stack event: " + event);
                     }
                 }
+                case INTENT_SCO_VOLUME_CHANGED ->
+                        processIntentScoVolume((Intent) message.obj, mDevice);
+                case SCO_VOLUME_CHANGED -> processScoVolume(message.arg1, mDevice);
                 default -> {
                     stateLogE("Unexpected msg " + getMessageName(message.what) + ": " + message);
                     return NOT_HANDLED;
@@ -1584,9 +1587,6 @@ class HeadsetStateMachine extends StateMachine {
                                 BluetoothHeadset.STATE_AUDIO_CONNECTED);
                     }
                 }
-                case INTENT_SCO_VOLUME_CHANGED ->
-                        processIntentScoVolume((Intent) message.obj, mDevice);
-                case SCO_VOLUME_CHANGED -> processScoVolume(message.arg1, mDevice);
                 case MICROPHONE_VOL_MUTE_CHANGED -> {
                     if (Flags.microphoneMuteStatusSync()) {
                         processMicrophoneVolume(mDevice);

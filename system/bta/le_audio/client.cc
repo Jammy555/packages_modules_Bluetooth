@@ -90,6 +90,7 @@
 #include "le_audio_utils.h"
 #include "main/shim/entry.h"
 #include "metrics_collector.h"
+#include "os/system_properties.h"
 #include "osi/include/alarm.h"
 #include "osi/include/osi.h"
 #include "osi/include/properties.h"
@@ -1429,6 +1430,16 @@ public:
         return;
       }
       log::info("Call is coming, speed up reconfiguration for a call");
+      /* If dual mode is enabled and duplex preference is not LE audio,
+       * no need to reconfigure LE audio stream for a call. HFP will handle it.
+       * This prevents CIG creation for CONVERSATIONAL when LE audio is not streaming*/
+      if (IsPreferredProfileLeAudioInDualMode(group)) {
+        log::info(
+                "Dual mode enabled and duplex preference is not LE audio, "
+                "skip reconfiguration to CONVERSATIONAL for group {}",
+                group->group_id_);
+        return;
+      }
       local_metadata_context_types_.sink.clear();
       local_metadata_context_types_.source.clear();
       reconfigure = true;
@@ -1502,6 +1513,14 @@ public:
   void SetInVoipCall(bool in_call) override {
     log::debug("in_voip_call: {}", in_call);
     in_voip_call_ = in_call;
+
+    if (!in_voip_call_) {
+      if (configuration_context_type_ == LeAudioContextType::CONVERSATIONAL) {
+        log::info("Voip call is ended, clear sink context type");
+        local_metadata_context_types_.sink.clear();
+        audioContextTypeManager_->OverrideContextTypes(local_metadata_context_types_);
+      }
+    }
   }
 
   bool IsInVoipCall() override {
@@ -1685,6 +1704,19 @@ public:
     log::info("active_group_id: {}, is_duplex_preference_le_audio: {}", group->group_id_,
               group->is_duplex_preference_le_audio);
     return group->is_duplex_preference_le_audio;
+  }
+
+  /* Returns true if dual mode audio is enabled and duplex preference is not LE audio.
+   * Used to skip LE audio reconfiguration/preparation for calls when HFP should handle it.
+   */
+  bool IsPreferredProfileLeAudioInDualMode(LeAudioDeviceGroup* group) {
+#ifdef __ANDROID__
+    return bluetooth::os::GetSystemPropertyBool(
+                   bluetooth::os::kIsDualModeAudioEnabledProperty, false) &&
+           !group->is_duplex_preference_le_audio;
+#else
+    return false;
+#endif
   }
 
   void groupSetAndNotifyInactive(bool autonomous_inactive) {
@@ -1893,7 +1925,14 @@ public:
        * phone is in a call.
        */
       if (prepare_for_a_call) {
-        if (!PrepareStreamForAConversational(group)) {
+        /* If dual mode is enabled and duplex preference is not LE audio,
+         * no need to prepare the stream for a call. */
+        if (IsPreferredProfileLeAudioInDualMode(group)) {
+          log::info(
+                  "Dual mode enabled and duplex preference is not LE audio, "
+                  "skip PrepareStreamForAConversational for group {}",
+                  group->group_id_);
+        } else if (!PrepareStreamForAConversational(group)) {
           log::error("Could not configure group {} for a call", group->group_id_);
           groupSetAndNotifyInactive(/* autonomous_inactive */ false);
           return;
@@ -2042,6 +2081,18 @@ public:
         log::error("Device {} is in invalid state: {}", leAudioDevice->address_,
                    bluetooth::common::ToString(current_connect_state));
 
+        return;
+      }
+
+      if (current_connect_state == DeviceConnectState::CONNECTED_AUTOCONNECT_GETTING_READY) {
+        log::info("{} already connected, getting profile ready", leAudioDevice->address_);
+        leAudioDevice->SetConnectionState(DeviceConnectState::CONNECTED_BY_USER_GETTING_READY);
+        return;
+      }
+
+      if (current_connect_state == DeviceConnectState::CONNECTED_BY_USER_GETTING_READY) {
+        log::info("{} already connected by the user, silent ignore, stay tuned",
+                  leAudioDevice->address_);
         return;
       }
 
@@ -2753,6 +2804,20 @@ public:
 
     if (leAudioDevice->conn_id_ != GATT_INVALID_CONN_ID) {
       log::debug("Already connected {}, conn_id=0x{:04x}", address, leAudioDevice->conn_id_);
+      /* Re-notify the upper layer in case it lost its state due to an
+       * unbond+rebond race where the Java state machine was recreated with
+       * group_id=-1 while the stack kept the live conn_id. Only do this when
+       * the device is fully connected — during the getting-ready phase a
+       * duplicate OPEN_EVT can arrive (from the background-connect
+       * re-registration in this same handler), and sending CONNECTED early
+       * would cause the Java state machine to log "bad state" when the real
+       * CONNECTED callback arrives after encryption/service-discovery. */
+      if (leAudioDevice->group_id_ != bluetooth::groups::kGroupUnknown &&
+          leAudioDevice->GetConnectionState() == DeviceConnectState::CONNECTED) {
+        callbacks_->OnGroupNodeStatus(address, leAudioDevice->group_id_,
+                                      GroupNodeStatus::ADDED);
+        callbacks_->OnConnectionState(ConnectionState::CONNECTED, address);
+      }
       return;
     }
 
@@ -4030,6 +4095,16 @@ public:
   void connectionReady(LeAudioDevice* leAudioDevice) {
     log::debug("{},  {}", leAudioDevice->address_,
                bluetooth::common::ToString(leAudioDevice->GetConnectionState()));
+
+    auto connection_state = leAudioDevice->GetConnectionState();
+    if (connection_state != DeviceConnectState::CONNECTED_BY_USER_GETTING_READY &&
+        connection_state != DeviceConnectState::CONNECTED_AUTOCONNECT_GETTING_READY) {
+      log::warn(
+              "{} connectionReady() called while in state {} "
+              "- ignoring stale GATT discovery completion",
+              leAudioDevice->address_, bluetooth::common::ToString(connection_state));
+      return;
+    }
 
     if (!com_android_bluetooth_flags_leaudio_use_aggressive_params()) {
       stack::l2cap::get_interface().L2CA_LockBleConnParamsForProfileConnection(
@@ -7282,7 +7357,7 @@ private:
   std::unique_ptr<LeAudioSourceAudioHalClient> le_audio_source_hal_client_;
   std::unique_ptr<LeAudioSinkAudioHalClient> le_audio_sink_hal_client_;
   static constexpr uint64_t kAudioSuspentKeepIsoAliveTimeoutMs = 500;
-  static constexpr uint64_t kAudioSuspentKeepIsoAliveDuringCallTimeoutMs = 2000;
+  static constexpr uint64_t kAudioSuspentKeepIsoAliveDuringCallTimeoutMs = 500;
   static constexpr uint64_t kAudioDisableTimeoutMs = 3000;
   static constexpr uint64_t kAudioUpdateRelaxedConnIntervalTimeoutMs = 15000;
   static constexpr char kAudioSuspentKeepIsoAliveTimeoutMsProp[] =

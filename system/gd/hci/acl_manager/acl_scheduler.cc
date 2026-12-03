@@ -20,6 +20,7 @@
 #include <com_android_bluetooth_flags.h>
 
 #include <deque>
+#include <functional>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -68,9 +69,16 @@ struct AclScheduler::impl {
       if (entry != nullptr && entry->address == address) {
         // If so, clear the current entry and advance the queue
         outgoing_entry_.reset();
+        // If we deliberately cancelled this outgoing to let a colliding incoming connection
+        // win (see CancelOutgoingAclConnectionIfPending), the controller emits a separate
+        // Connection Complete for the incoming. In that case we must NOT erase the pending
+        // incoming below - it still needs to be reported through handle_incoming_connection
+        // when its own completion arrives.
+        bool cancelled_for_incoming = cancelled_outgoing_address_set_.erase(address) != 0;
         handle_outgoing_connection();
         // Check if incoming request also exists for this address
-        if (com_android_bluetooth_flags_acl_fix_in_and_out_connection_reqs() &&
+        if (!cancelled_for_incoming &&
+            com_android_bluetooth_flags_acl_fix_in_and_out_connection_reqs() &&
             incoming_connecting_address_set_.find(address) !=
                     incoming_connecting_address_set_.end()) {
           log::warn("Incoming connection request also exists for {}", address);
@@ -115,20 +123,91 @@ struct AclScheduler::impl {
             },
             [&]() { cancel_connection(); },
             [&](auto /* entry */) { cancel_connection_completed(); });
-    if (!ok) {
-      log::error("Attempted to cancel connection to {} that does not exist", address);
+    if (ok) {
+      return;
+    }
+    // Only reachable when an incoming connection's Accept Connection Request failed (Command
+    // Disallowed / similar), which means the controller will never send a matching Connection
+    // Complete for it. If the address was registered as a pending incoming connection, clear it
+    // here - otherwise it blocks every future outgoing operation (ACL connections *and* Remote
+    // Name Requests, to any peer) until AclScheduler::Stop() runs.
+    if (incoming_connecting_address_set_.erase(address) != 0) {
+      log::info("Cleared pending incoming connection to {} after failed accept", address);
+      try_dequeue_next_operation();
+      return;
+    }
+    log::error("Attempted to cancel connection to {} that does not exist", address);
+  }
+
+  // Cancel an outstanding/queued OUTGOING Create Connection to this address, if any, so it does
+  // not collide at the controller with an incoming connection request from the same peer. Unlike
+  // CancelAclConnection this is a silent no-op when nothing matches, so it is safe to call
+  // unconditionally on every incoming connection.
+  void CancelOutgoingAclConnectionIfPending(
+          Address address, common::ContextualOnceCallback<void()> cancel_connection) {
+    // Is this address the currently-outstanding outgoing Create Connection?
+    if (outgoing_entry_.has_value()) {
+      auto* entry = std::get_if<AclCreateConnectionQueueEntry>(&outgoing_entry_.value());
+      if (entry != nullptr && entry->address == address) {
+        // The Create Connection was already sent; ask the caller to emit Create Connection
+        // Cancel. outgoing_entry_ stays set until the resulting Connection Complete arrives
+        // (same contract as CancelAclConnection). Remember that we cancelled it on purpose so
+        // ReportAclConnectionCompletion does not erase the incoming we are about to accept.
+        log::info("Cancelling outstanding outgoing connection to {} to accept incoming", address);
+        cancelled_outgoing_address_set_.insert(address);
+        cancel_connection();
+        return;
+      }
+    }
+    // Otherwise drop any queued (not-yet-started) outgoing Create Connection to this address. Such
+    // an entry never reached the controller, so there is no Connection Complete to wait for and
+    // nothing to remember.
+    auto it = std::find_if(pending_outgoing_operations_.begin(), pending_outgoing_operations_.end(),
+                           [&](const QueueEntry& e) {
+                             auto* p = std::get_if<AclCreateConnectionQueueEntry>(&e);
+                             return p != nullptr && p->address == address;
+                           });
+    if (it != pending_outgoing_operations_.end()) {
+      log::info("Dropping queued outgoing connection to {} to accept incoming", address);
+      pending_outgoing_operations_.erase(it);
     }
   }
 
   void EnqueueRemoteNameRequest(Address address,
                                 common::ContextualOnceCallback<void()> start_request,
                                 common::ContextualOnceCallback<void()> cancel_request_completed) {
+    if (stopped_) {
+      log::warn("Scheduler stopped, not enqueuing RemoteNameRequest.");
+      return;
+    }
+    // Fast path: an RNR to a device that already has an established ACL connection does not
+    // need the controller's paging resource, so it must not be starved behind an unrelated
+    // outgoing operation that IS using that resource (e.g. an ACL Create Connection to a
+    // different device). Dispatch immediately, tracked separately from outgoing_entry_/
+    // pending_outgoing_operations_ since it never contends for either.
+    if (is_already_connected_ && is_already_connected_(address) &&
+        !in_flight_connected_rnrs_.contains(address)) {
+      log::info(
+              "RNR target {} already has an ACL connection - dispatching immediately, bypassing "
+              "queue",
+              address);
+      in_flight_connected_rnrs_.insert(address);
+      start_request();
+      return;
+    }
     pending_outgoing_operations_.push_back(RemoteNameRequestQueueEntry{
             address, std::move(start_request), std::move(cancel_request_completed)});
     try_dequeue_next_operation();
   }
 
-  void ReportRemoteNameRequestCompletion(Address /* address */) {
+  void ReportRemoteNameRequestCompletion(Address address) {
+    auto fast_path_it = in_flight_connected_rnrs_.find(address);
+    if (fast_path_it != in_flight_connected_rnrs_.end()) {
+      in_flight_connected_rnrs_.erase(fast_path_it);
+      log::info("Remote name request (already-connected fast path) completed for {}", address);
+      return;
+    }
+
     if (!outgoing_entry_.has_value()) {
       log::error("Remote name request completion reported, but none taking place!");
       return;
@@ -155,6 +234,13 @@ struct AclScheduler::impl {
 
   void CancelRemoteNameRequest(Address address,
                                common::ContextualOnceCallback<void()> cancel_request) {
+    if (in_flight_connected_rnrs_.contains(address)) {
+      // Already dispatched via the fast path (mirrors the "already outgoing" cancel branch
+      // below) - actually cancel at the HCI layer; ReportRemoteNameRequestCompletion will clear
+      // the tracking entry once the cancellation completes.
+      cancel_request();
+      return;
+    }
     auto ok = cancel_outgoing_or_queued_connection(
             [&](auto& entry) {
               auto entry_ptr = std::get_if<RemoteNameRequestQueueEntry>(&entry);
@@ -176,6 +262,16 @@ struct AclScheduler::impl {
       handler_->WaitUntilStopped(std::chrono::milliseconds(2000));
       delete handler_;
     }
+    pending_outgoing_operations_.clear();
+    outgoing_entry_.reset();
+    incoming_connecting_address_set_.clear();
+    cancelled_outgoing_address_set_.clear();
+    in_flight_connected_rnrs_.clear();
+    log::info("AclScheduler stopped: state cleared.");
+  }
+
+  void SetConnectionCheckCallback(std::function<bool(Address)> is_already_connected) {
+    is_already_connected_ = std::move(is_already_connected);
   }
 
 private:
@@ -292,6 +388,12 @@ private:
   std::optional<QueueEntry> outgoing_entry_;
   std::deque<QueueEntry> pending_outgoing_operations_;
   std::unordered_set<Address> incoming_connecting_address_set_;
+  // Addresses whose outstanding outgoing Create Connection we cancelled on purpose to resolve a
+  // page/accept collision in favor of an incoming connection. Used to avoid erasing the pending
+  // incoming when the cancelled outgoing's completion arrives.
+  std::unordered_set<Address> cancelled_outgoing_address_set_;
+  std::unordered_set<Address> in_flight_connected_rnrs_;
+  std::function<bool(Address)> is_already_connected_;
   bool stopped_ = false;
 
 public:
@@ -341,6 +443,12 @@ void AclScheduler::CancelAclConnection(
                          std::move(cancel_connection), std::move(cancel_connection_completed));
 }
 
+void AclScheduler::CancelOutgoingAclConnectionIfPending(
+        Address address, common::ContextualOnceCallback<void()> cancel_connection) {
+  pimpl_->handler_->Call(&impl::CancelOutgoingAclConnectionIfPending,
+                         common::Unretained(pimpl_.get()), address, std::move(cancel_connection));
+}
+
 void AclScheduler::EnqueueRemoteNameRequest(
         Address address, common::ContextualOnceCallback<void()> start_request,
         common::ContextualOnceCallback<void()> cancel_request_completed) {
@@ -357,6 +465,11 @@ void AclScheduler::CancelRemoteNameRequest(Address address,
                                            common::ContextualOnceCallback<void()> cancel_request) {
   pimpl_->handler_->Call(&impl::CancelRemoteNameRequest, common::Unretained(pimpl_.get()), address,
                          std::move(cancel_request));
+}
+
+void AclScheduler::SetConnectionCheckCallback(std::function<bool(Address)> is_already_connected) {
+  pimpl_->handler_->Call(&impl::SetConnectionCheckCallback, common::Unretained(pimpl_.get()),
+                         std::move(is_already_connected));
 }
 
 }  // namespace acl_manager

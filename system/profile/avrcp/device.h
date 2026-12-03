@@ -298,9 +298,16 @@ public:
    */
   void DeviceDisconnected();
 
+  /**
+   * Notify the device that an outgoing command sent with the given label got
+   * no response before the AVRC command timer expired.
+   */
+  void CommandTimeout(uint8_t label);
+
   friend std::ostream& operator<<(std::ostream& out, const Device& c);
 
 private:
+  void SendSetAbsoluteVolume(int8_t volume);
   // This should always contain one item which represents the root id on the
   // current player.
   std::string CurrentFolder() const {
@@ -375,6 +382,11 @@ private:
   // Labels used for messages currently in flight.
   std::set<uint8_t> active_labels_;
   bool set_vol_cmd_in_progress_ = false;
+  // Label and level of the SetAbsoluteVolume command currently in flight.
+  uint8_t set_vol_label_ = MAX_TRANSACTION_LABEL;
+  uint8_t last_set_vol_label_ = MAX_TRANSACTION_LABEL - 1;
+  int8_t set_vol_requested_ = -1;
+  bool set_vol_retried_ = false;
 
   int8_t volume_ = -1;
   std::optional<int8_t> pending_volume_ = {};

@@ -1262,6 +1262,114 @@ TEST_F(AvrcpDeviceTest, setVolumeAfterReconnectionTest) {
   test_device->SetVolume(vol);
 }
 
+TEST_F(AvrcpDeviceTest, setVolumeSendsNewestRequestWhenResponseRepeatsLevel) {
+  MockMediaInterface interface;
+  NiceMock<MockA2dpInterface> a2dp_interface;
+  NiceMock<MockVolumeInterface> vol_interface;
+  test_device->RegisterInterfaces(&interface, &a2dp_interface, &vol_interface, nullptr);
+  EXPECT_CALL(a2dp_interface, active_peer()).WillRepeatedly(Return(test_device->GetAddress()));
+  uint8_t label = 0;
+  auto respond = [&](uint8_t volume) {
+    auto response = SetAbsoluteVolumeResponseBuilder::MakeBuilder(volume);
+    auto packet = TestAvrcpPacket::Make();
+    response->Serialize(packet);
+    SendMessage(label, packet);
+  };
+
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x48))))
+          .WillOnce(SaveArg<0>(&label));
+  test_device->SetVolume(0x48);
+  respond(0x48);
+
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x20))))
+          .WillOnce(SaveArg<0>(&label));
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x00))))
+          .Times(1);
+  test_device->SetVolume(0x20);
+  test_device->SetVolume(0x00);
+  respond(0x48);
+}
+
+TEST_F(AvrcpDeviceTest, setVolumeTimeoutSendsPendingVolume) {
+  uint8_t label = MAX_TRANSACTION_LABEL;
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x48))))
+          .WillOnce(SaveArg<0>(&label));
+  test_device->SetVolume(0x48);
+  test_device->SetVolume(0x30);
+
+  // The remote never answers: the queued volume must still go out.
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x30))))
+          .Times(1);
+  test_device->CommandTimeout(label);
+}
+
+TEST_F(AvrcpDeviceTest, setVolumeTimeoutRetriesOnceThenUnblocks) {
+  std::vector<uint8_t> labels;
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x48))))
+          .Times(2)
+          .WillRepeatedly([&](uint8_t l, bool, const AvrcpResponse&) { labels.push_back(l); });
+  test_device->SetVolume(0x48);
+  test_device->CommandTimeout(labels.back());
+  ASSERT_EQ(labels.size(), 2u);
+  EXPECT_NE(labels[0], labels[1]);
+  test_device->CommandTimeout(labels.back());
+
+  // A timeout for an unrelated label is ignored.
+  test_device->CommandTimeout(labels[0]);
+
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x20))))
+          .Times(1);
+  test_device->SetVolume(0x20);
+}
+
+TEST_F(AvrcpDeviceTest, setVolumeIgnoresLateResponseAfterTimeout) {
+  MockMediaInterface interface;
+  NiceMock<MockA2dpInterface> a2dp_interface;
+  NiceMock<MockVolumeInterface> vol_interface;
+  test_device->RegisterInterfaces(&interface, &a2dp_interface, &vol_interface, nullptr);
+  EXPECT_CALL(a2dp_interface, active_peer()).WillRepeatedly(Return(test_device->GetAddress()));
+
+  uint8_t first = MAX_TRANSACTION_LABEL;
+  uint8_t second = MAX_TRANSACTION_LABEL;
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x48))))
+          .WillOnce(SaveArg<0>(&first));
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x30))))
+          .WillOnce(SaveArg<0>(&second));
+  test_device->SetVolume(0x48);
+  test_device->SetVolume(0x30);
+  test_device->CommandTimeout(first);
+  ASSERT_NE(first, second);
+
+  // The late answer to the first command must neither move the system volume
+  // nor finish the command that is now in flight.
+  EXPECT_CALL(vol_interface, SetVolume(_)).Times(0);
+  auto late = SetAbsoluteVolumeResponseBuilder::MakeBuilder(0x48);
+  auto packet = TestAvrcpPacket::Make();
+  late->Serialize(packet);
+  SendMessage(first, packet);
+
+  // Still in flight, so this one is only queued.
+  test_device->SetVolume(0x10);
+  Mock::VerifyAndClearExpectations(&response_cb);
+
+  EXPECT_CALL(response_cb,
+              Call(_, false, matchPacket(SetAbsoluteVolumeRequestBuilder::MakeBuilder(0x10))))
+          .Times(1);
+  auto answer = SetAbsoluteVolumeResponseBuilder::MakeBuilder(0x30);
+  auto packet2 = TestAvrcpPacket::Make();
+  answer->Serialize(packet2);
+  SendMessage(second, packet2);
+}
+
 TEST_F(AvrcpDeviceTest, playPushedActiveDeviceTest) {
   MockMediaInterface interface;
   NiceMock<MockA2dpInterface> a2dp_interface;

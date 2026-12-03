@@ -254,9 +254,9 @@ struct iso_impl {
                                uint8_t* stream, uint16_t len) {
     uint8_t status;
 
-    log::assert_that(len == 2, "Invalid packet length: {}", len);
+    log::assert_that(len == 1, "Invalid packet length: {}", len);
 
-    STREAM_TO_UINT16(status, stream);
+    STREAM_TO_UINT8(status, stream);
 
     for (auto cis_param : conn_params.conn_pairs) {
       cis_establish_cmpl_evt evt;

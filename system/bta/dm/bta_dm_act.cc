@@ -994,6 +994,13 @@ static void bta_dm_adjust_roles(bool delay_role_switch) {
                 break;
             }
           } else {
+            // switch_delay_timer may be null if bta_dm_deinit_cb() was called (BT disabling)
+            // while a pending bta_dm_acl_down event is still being processed.
+            if (bta_dm_cb.switch_delay_timer == nullptr) {
+              log::warn("switch_delay_timer is null, skipping role switch delay for peer:{}",
+                        bta_dm_cb.device_list.peer_device[i].peer_bdaddr);
+              continue;
+            }
             uint64_t delay = BTA_DM_SWITCH_DELAY_TIMER_MS;
             if (com_android_bluetooth_flags_extend_and_randomize_role_switch_delay()) {
               delay = bluetooth::os::GenerateRandom() %
@@ -1628,11 +1635,42 @@ void bta_dm_clear_filter_accept_list(void) {
  * Function         bta_dm_disconnect_all_acls
  *
  * Description      Disconnects all ACL connections.
+ *                  Aligned with bta_dm_disable_timer_cback: if the disable
+ *                  timer is already running (set by bta_dm_bredr_cleanup to
+ *                  allow RFCOMM graceful teardown), defer to it rather than
+ *                  sending HCI_Disconnect immediately.  Otherwise iterate the
+ *                  link-db and call btm_remove_acl() per link, which goes
+ *                  through the proper stack layers instead of bypassing them.
  *
  ******************************************************************************/
 void bta_dm_disconnect_all_acls(void) {
   log::verbose("bta_dm_disconnect_all_acls in bta_dm_act");
-  bluetooth::shim::BTM_DisconnectAllAcls();
+
+  /* If bta_dm_bredr_cleanup already armed the disable_timer, let it fire so
+   * that RFCOMM can complete its DISC/UA exchange before the ACL is torn
+   * down.  Forcing an immediate HCI_Disconnect here would race with the
+   * graceful RFCOMM teardown and produce RFC_MX_EVENT_DISC_IND instead of
+   * the expected UA response. */
+  if (alarm_is_scheduled(bta_dm_cb.disable_timer)) {
+    log::warn(
+        "bta_dm_disconnect_all_acls: disable_timer already scheduled "
+        "(bta_dm_bredr_cleanup pending) – deferring to graceful teardown");
+    return;
+  }
+
+  /* No pending graceful-teardown timer: disconnect every link the same way
+   * bta_dm_disable_timer_cback does (btm_remove_acl, not
+   * BTM_DisconnectAllAcls), so upper-layer protocols get a chance to clean
+   * up before the link goes away. */
+  uint8_t i;
+  log::warn("bta_dm_disconnect_all_acls: num acl links={} device count={}",
+            BTM_GetNumAclLinks(), bta_dm_cb.device_list.count);
+  if (BTM_GetNumAclLinks()) {
+    for (i = 0; i < bta_dm_cb.device_list.count; i++) {
+      btm_remove_acl(bta_dm_cb.device_list.peer_device[i].peer_bdaddr,
+                     bta_dm_cb.device_list.peer_device[i].transport);
+    }
+  }
 }
 
 /*******************************************************************************

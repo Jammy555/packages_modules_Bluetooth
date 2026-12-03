@@ -28,6 +28,7 @@
 #include "stack/rfcomm/rfc_int.h"
 #include "stack/test/common/stack_test_packet_utils.h"
 #include "stack/test/rfcomm/stack_rfcomm_test_utils.h"
+#include "test/mock/mock_main_shim_entry.h"
 #include "test/mock/mock_stack_l2cap_interface.h"
 
 #define TEST_BT com::android::bluetooth::flags
@@ -153,10 +154,21 @@ protected:
     rfcomm_callback = &rfcomm_callback_;
     EXPECT_CALL(mock_stack_l2cap_interface_, L2CA_Register(BT_PSM_RFCOMM, _, _, _, _, _, _))
             .WillOnce(Return(BT_PSM_RFCOMM));
+
+    bluetooth::hci::testing::mock_controller_ =
+            std::make_unique<bluetooth::hci::testing::MockController>();
+    hci::Address mac_address;
+    hci::Address::FromString("11:22:33:44:55:66", mac_address);
+    ON_CALL(*bluetooth::hci::testing::mock_controller_, GetMacAddress())
+            .WillByDefault(Return(mac_address));
+
     RFCOMM_Init();
     l2cap_appl_info_ = rfc_cb.rfc.reg_info;
   }
-  void TearDown() override { bluetooth::testing::stack::l2cap::reset_interface(); }
+  void TearDown() override {
+    bluetooth::hci::testing::mock_controller_.reset();
+    bluetooth::testing::stack::l2cap::reset_interface();
+  }
 };
 
 // TODO: b/406250389 - Remove when deleting flag donot_collide_with_closed_port
@@ -480,5 +492,6 @@ TEST_F_WITH_FLAGS(StackRfcommTest, collide_then_close_outgoing_after_timeout,
   EXPECT_CALL(rfcomm_callback_,
               PortManagementCallback(tPORT_RESULT::PORT_PEER_CONNECTION_FAILED, client_handle, 1));
   l2cap_appl_info_.pL2CA_DisconnectInd_Cb(outgoing_lcid, false);
-  ASSERT_EQ(p_mcb->state, RFC_MX_STATE_IDLE);
+  // Since it's the initiator, it sends SABME and waits for UA
+  ASSERT_EQ(p_mcb->state, RFC_MX_STATE_SABME_WAIT_UA);
 }

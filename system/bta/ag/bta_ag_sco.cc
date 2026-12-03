@@ -471,6 +471,9 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
     p_scb->codec_fallback = false;
     /* Force AG to send +BCS for the next audio connection. */
     p_scb->codec_updated = true;
+    /* Reflect the codec actually used for this SCO connection so that
+     * BTA_AG_CODEC_EVT reports CVSD instead of the stale pre-fallback codec. */
+    p_scb->sco_codec = BTM_SCO_CODEC_CVSD;
     /* reset to CVSD S4 settings as the preferred */
     p_scb->codec_cvsd_settings = BTA_AG_SCO_CVSD_SETTINGS_S4;
     /* Reset mSBC settings to T2 for the next audio connection */
@@ -866,10 +869,21 @@ static void bta_ag_sco_event(tBTA_AG_SCB* p_scb, uint8_t event) {
               /* sco open is not started yet. just go back to listening */
               p_sco->state = BTA_AG_SCO_LISTEN_ST;
               p_sco->p_curr_scb = nullptr;
+              bta_ag_cback_sco(p_scb, BTA_AG_AUDIO_CLOSE_EVT);
+              bta_sys_sco_unuse(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
             }
           } else {
             /* sco open is not started yet. just go back to listening */
             p_sco->state = BTA_AG_SCO_LISTEN_ST;
+            p_sco->p_curr_scb = nullptr;
+            // call app callback to notify HeadsetStateMachine exits AudioConnecting
+            bta_ag_cback_sco(p_scb, BTA_AG_AUDIO_CLOSE_EVT);
+            /* The earlier bta_sys_sco_use() (e.g. from bta_ag_hfp_result()
+             * handling BTA_AG_IN_CALL_RES) is otherwise never balanced on this
+             * path, since the SCO HCI connection was never established here.
+             * Without this, BTA_AV's sco_occupied stays stuck at true and
+             * blocks every future A2DP start. */
+            bta_sys_sco_unuse(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
           }
           break;
 
@@ -1612,7 +1626,7 @@ void bta_ag_sco_conn_rsp(tBTA_AG_SCB* p_scb, tBTM_ESCO_CONN_REQ_EVT_DATA* /*p_da
   }
 
   /* If SCO open was initiated from HS, it must be CVSD */
-  p_scb->inuse_codec = tBTA_AG_UUID_CODEC::UUID_CODEC_NONE;
+  p_scb->inuse_codec = tBTA_AG_UUID_CODEC::UUID_CODEC_CVSD;
   /* Send pending commands to create SCO connection to peer */
   enh_esco_params_t params = {};
   bool offload = hfp_hal_interface::get_offload_enabled();

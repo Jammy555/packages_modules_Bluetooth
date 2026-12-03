@@ -65,6 +65,7 @@ void out_calculate_feeding_delay_ms(const BluetoothStreamOut* out, uint32_t* lat
   // absorbed_timestamp is the ...
   struct timespec absorbed_timestamp = {};
   bool timestamp_fetched = false;
+  bool own_position = false;
 
   std::unique_lock<std::mutex> lock(out->mutex_);
   if (out->bluetooth_output_->GetPresentationPosition(&delay_report_ns, &absorbed_bytes,
@@ -75,6 +76,15 @@ void out_calculate_feeding_delay_ms(const BluetoothStreamOut* out, uint32_t* lat
     // by ourselves.
     if (delay_report_ms > kMinimumDelayMs && delay_report_ms < kMaximumDelayMs) {
       timestamp_fetched = true;
+      // Some vendor session libraries (QTI) report the headset delay but no
+      // data position. Count from our own writes then, with the frame still in
+      // flight to the stack treated as unplayed, so AudioFlinger gets usable
+      // timestamps instead of a zero time and apps can keep audio in sync.
+      if (absorbed_bytes == 0 && absorbed_timestamp.tv_sec == 0 &&
+          absorbed_timestamp.tv_nsec == 0) {
+        clock_gettime(CLOCK_MONOTONIC, &absorbed_timestamp);
+        own_position = true;
+      }
     } else if (delay_report_ms >= kMaximumDelayMs) {
       LOG(INFO) << __func__ << ": state=" << out->bluetooth_output_->GetState()
                 << ", delay_report=" << delay_report_ns << "ns abnormal";
@@ -102,7 +112,8 @@ void out_calculate_feeding_delay_ms(const BluetoothStreamOut* out, uint32_t* lat
     *latency_ms = delay_report_ms;
   }
   if (frames != nullptr) {
-    const uint64_t latency_frames = delay_report_ms * out->sample_rate_ / 1000;
+    uint64_t latency_frames = delay_report_ms * out->sample_rate_ / 1000;
+    if (own_position) latency_frames += out->frames_count_;
     *frames = absorbed_bytes / audio_stream_out_frame_size(&out->stream_out_);
     if (out->frames_presented_ < *frames) {
       // Are we (the audio HAL) reset?! The stack counter is obsoleted.

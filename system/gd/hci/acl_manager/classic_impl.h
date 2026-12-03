@@ -67,6 +67,8 @@ struct classic_impl {
             handler_->BindOn(this, &classic_impl::on_classic_disconnect),
             handler_->BindOn(this, &classic_impl::on_incoming_connection),
             handler_->BindOn(this, &classic_impl::on_read_remote_version_information));
+    acl_scheduler_.SetConnectionCheckCallback(
+            [this](Address address) { return is_classic_link_already_connected(address); });
   }
 
   ~classic_impl() {
@@ -270,6 +272,13 @@ public:
       auto reason = RejectConnectionReason::UNACCEPTABLE_BD_ADDR;
       this->reject_connection(RejectConnectionRequestBuilder::Create(address, reason));
     } else if (should_accept_connection_.Run(address, cod)) {
+      // If we are simultaneously paging this same peer (an outgoing Create Connection is
+      // outstanding/queued for this address), accepting now would collide with our own page
+      // at the controller and end in LMP_RESPONSE_TIMEOUT. Cancel the outstanding outgoing
+      // first so the incoming can be accepted cleanly. This is a no-op when there is no such
+      // outgoing.
+      acl_scheduler_.CancelOutgoingAclConnectionIfPending(
+              address, handler_->BindOnceOn(this, &classic_impl::actually_cancel_connect, address));
       this->accept_connection(address);
     } else {
       auto reason = RejectConnectionReason::LIMITED_RESOURCES;  // TODO: determine reason

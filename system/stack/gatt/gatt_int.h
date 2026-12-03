@@ -637,6 +637,7 @@ tGATT_TCB* gatt_find_tcb_by_cid(uint16_t lcid);
 tGATT_TCB* gatt_allocate_tcb_by_bdaddr(const RawAddress& bda, tBT_TRANSPORT transport);
 tGATT_TCB* gatt_get_tcb_by_idx(uint8_t tcb_idx);
 tGATT_TCB* gatt_find_tcb_by_addr(const RawAddress& bda, tBT_TRANSPORT transport);
+uint8_t gatt_num_app_hold_links(const RawAddress& bda, tBT_TRANSPORT transport);
 bool gatt_send_ble_burst_data(const RawAddress& remote_bda, BT_HDR* p_buf);
 uint16_t gatt_get_mtu_pref(const tGATT_REG* p_reg, const RawAddress& bda);
 uint16_t gatt_get_apps_preferred_mtu(const RawAddress& bda);

@@ -1879,3 +1879,14 @@ void gatt_remove_apps_mtu_prefs(const RawAddress& bda) {
     p_reg.get()->mtu_prefs.erase(bda);
   }
 }
+
+uint8_t gatt_num_app_hold_links(const RawAddress& bda, tBT_TRANSPORT transport) {
+  uint8_t num_links = 0;
+
+  tGATT_TCB* p_tcb = gatt_find_tcb_by_addr(bda, transport);
+  if (p_tcb != NULL) {
+    num_links = p_tcb->app_hold_link.size();
+  }
+  log::debug(" num_links = {}", num_links);
+  return num_links;
+}

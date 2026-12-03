@@ -510,11 +510,15 @@ public:
     log::info("UNIMPLEMENTED");
   }
 
-  void OnFlowSpecificationComplete(hci::FlowDirection /* flow_direction */,
-                                   hci::ServiceType /* service_type */, uint32_t /* token_rate */,
-                                   uint32_t /* token_bucket_size */, uint32_t /* peak_bandwidth */,
-                                   uint32_t /* access_latency */) override {
-    log::info("UNIMPLEMENTED");
+  void OnFlowSpecificationComplete(hci::FlowDirection flow_direction,
+                                   hci::ServiceType service_type, uint32_t token_rate,
+                                   uint32_t token_bucket_size, uint32_t peak_bandwidth,
+                                   uint32_t access_latency) override {
+    log::debug(
+            "Flow specification complete handle:0x{:04x} direction:{} service_type:{} "
+            "token_rate:{} bucket_size:{} peak_bandwidth:{} access_latency:{}",
+            handle_, hci::FlowDirectionText(flow_direction), hci::ServiceTypeText(service_type),
+            token_rate, token_bucket_size, peak_bandwidth, access_latency);
   }
 
   void OnFlushOccurred() override { log::info("UNIMPLEMENTED"); }

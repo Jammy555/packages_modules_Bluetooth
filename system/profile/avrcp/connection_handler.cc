@@ -36,6 +36,7 @@
 #include "packet/avrcp/avrcp_packet.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
+#include "stack/include/main_thread.h"
 #include "stack/include/sdp_status.h"
 
 extern bool btif_av_peer_is_connected_sink(const RawAddress& peer_address);
@@ -167,7 +168,27 @@ bool ConnectionHandler::ConnectDevice(const RawAddress& bdaddr) {
     return;
   };
 
-  return SdpLookup(bdaddr, base::Bind(connection_lambda, this, bdaddr), false, false);
+  if (SdpLookup(bdaddr, base::Bind(connection_lambda, this, bdaddr), false, false)) {
+    sdp_busy_retries_.erase(bdaddr);
+    return true;
+  }
+  // Only one AVRCP SDP query can run at a time.
+  constexpr int kMaxSdpBusyRetries = 10;
+  if (sdp_busy_retries_[bdaddr]++ < kMaxSdpBusyRetries) {
+    log::warn("AVRCP SDP busy, retrying connection to {}", bdaddr);
+    do_in_main_thread_delayed(base::BindOnce(
+                                      [](base::WeakPtr<ConnectionHandler> handler,
+                                         RawAddress address) {
+                                        if (handler) {
+                                          handler->ConnectDevice(address);
+                                        }
+                                      },
+                                      weak_ptr_factory_.GetWeakPtr(), bdaddr),
+                              std::chrono::milliseconds(500));
+    return true;
+  }
+  sdp_busy_retries_.erase(bdaddr);
+  return false;
 }
 
 bool ConnectionHandler::DisconnectDevice(const RawAddress& bdaddr) {
@@ -229,10 +250,14 @@ bool ConnectionHandler::SdpLookup(const RawAddress& bdaddr, SdpCallback cb, bool
     }
   }
 
-  return avrc_->FindService(UUID_SERVCLASS_AV_REMOTE_CONTROL, bdaddr, &db_params,
-                            base::Bind(&ConnectionHandler::SdpCb, weak_ptr_factory_.GetWeakPtr(),
-                                       bdaddr, cb, disc_db, retry, incoming_connection)) ==
-         AVRC_SUCCESS;
+  if (avrc_->FindService(UUID_SERVCLASS_AV_REMOTE_CONTROL, bdaddr, &db_params,
+                         base::Bind(&ConnectionHandler::SdpCb, weak_ptr_factory_.GetWeakPtr(),
+                                    bdaddr, cb, disc_db, retry, incoming_connection)) !=
+      AVRC_SUCCESS) {
+    osi_free(disc_db);
+    return false;
+  }
+  return true;
 }
 
 bool ConnectionHandler::AvrcpConnect(bool initiator, const RawAddress& bdaddr) {
@@ -344,6 +369,14 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16
     case AVRC_BROWSE_CLOSE_IND_EVT:
       log::info("Browse Close Event");
       break;
+    case AVRC_CMD_TIMEOUT_EVT: {
+      // For a timeout the result carries the label of the unanswered command.
+      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
+      auto device = device_map_.find(handle);
+      if (device != device_map_.end()) {
+        device->second->CommandTimeout(static_cast<uint8_t>(result));
+      }
+    } break;
     default:
       log::error("Unknown AVRCP Control event");
       break;
@@ -419,7 +452,8 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
         DisconnectDevice(*peer_addr);
       }
       // Open for the next incoming connection. The handle will not be the same
-      // as this one which will be closed when the device is disconnected.
+      // as this one which will be closed when the device is disconnected, so
+      // CleanUp() must close the new listening handle rather than this one.
       AvrcpConnect(false, RawAddress::kAny);
 
       // Check peer audio role: src or sink and connect A2DP after 3 seconds
@@ -459,6 +493,14 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
     case AVRC_BROWSE_CLOSE_IND_EVT:
       log::info("Browse Close Event");
       break;
+    case AVRC_CMD_TIMEOUT_EVT: {
+      // For a timeout the result carries the label of the unanswered command.
+      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
+      auto device = device_map_.find(handle);
+      if (device != device_map_.end()) {
+        device->second->CommandTimeout(static_cast<uint8_t>(result));
+      }
+    } break;
     default:
       log::error("Unknown AVRCP Control event");
       break;

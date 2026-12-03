@@ -762,13 +762,17 @@ static void hh_open_handler(tBTA_HH_CONN& conn) {
 
     // Resume background connection attempt for added HOGP device.
     if (com_android_bluetooth_flags_reconnect_on_hogp_connection_failure() &&
-        conn.link_spec.transport == BT_TRANSPORT_LE) {
+        conn.link_spec.transport == BT_TRANSPORT_LE && !conn.suppress_reconnect) {
       btif_hh_added_device_t* added_dev = btif_hh_find_added_dev(conn.link_spec);
       if (added_dev != nullptr && added_dev->reconnect_allowed) {
         log::info("Resuming background connection attempt for {}", conn.link_spec);
         BTA_HhOpen(conn.link_spec, false);
       }
+    } else if (conn.suppress_reconnect) {
+      log::warn("Suppressing automatic HOGP reconnect for {} after connection establishment failure",
+                conn.link_spec);
     }
+
     return;
   }
 
@@ -1128,10 +1132,6 @@ void btif_hh_remove_device(const tAclLinkSpec& link_spec) {
   btif_hh_device_t* p_dev;
   while ((p_dev = btif_hh_find_dev_by_link_spec(link_spec)) != nullptr) {
     announce_vup = true;
-    // Notify service of disconnection to avoid state mismatch
-    do_in_jni_thread(
-            base::Bind([](tAclLinkSpec ls) { BTHH_STATE_UPDATE(ls, BTHH_CONN_STATE_DISCONNECTED); },
-                       p_dev->link_spec));
 
     if (btif_hh_cb.device_num > 0) {
       btif_hh_cb.device_num--;
@@ -1141,8 +1141,32 @@ void btif_hh_remove_device(const tAclLinkSpec& link_spec) {
 
     BTA_HhRemoveDev(p_dev->dev_handle);  // Remove the connection, in case it was pending
     bta_hh_co_close(p_dev);
+    // Only notify upper layers if the device was in an active state (CONNECTED,
+    // CONNECTING, or ACCEPTING). If already DISCONNECTED or DISCONNECTING, the
+    // upper layer has already been notified and sending another callback would
+    // produce a duplicate DISCONNECTED event.
+    //
+    // Concretely: hh_vc_unplug_handler sets p_dev->dev_status = BTHH_CONN_STATE_DISCONNECTED
+    // and fires BTHH_STATE_UPDATE before calling btif_hh_remove_device(). Without this
+    // guard the do_in_jni_thread below would fire a second BTHH_STATE_UPDATE(DISCONNECTED),
+    // which arrives at HidHostService after handleMessageOnVirtualUnplug has already
+    // called mInputDevices.remove(), causing "Disconnect and unknown inputDevice" ->
+    // nativeDisconnect -> "Unknown link" / UNHANDLED errors.
+    const bool needs_disconnect_notification =
+            (p_dev->dev_status == BTHH_CONN_STATE_CONNECTED ||
+             p_dev->dev_status == BTHH_CONN_STATE_CONNECTING ||
+             p_dev->dev_status == BTHH_CONN_STATE_ACCEPTING);
+    const tAclLinkSpec dev_link_spec = p_dev->link_spec;
     p_dev->dev_status = BTHH_CONN_STATE_UNKNOWN;
     p_dev->dev_handle = BTA_HH_INVALID_HANDLE;
+    if (needs_disconnect_notification) {
+      // Notify upper layers of disconnection to avoid getting states out of sync.
+      do_in_jni_thread(base::Bind(
+              [](tAclLinkSpec ls) { BTHH_STATE_UPDATE(ls, BTHH_CONN_STATE_DISCONNECTED); },
+              dev_link_spec));
+    } else {
+      log::info("Ignore state BTHH_CONN_STATE_DISCONNECTED");
+    }
   }
 
   // Remove pending connection if address matches

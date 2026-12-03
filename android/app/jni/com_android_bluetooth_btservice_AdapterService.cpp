@@ -237,6 +237,20 @@ static void remote_device_properties_callback(bt_status_t status, RawAddress* bd
     return;
   }
 
+  // Under jni_batch_memory_management the CallbackEnv constructor asserts
+  // fatally (SIGABRT) when the JVM callback env is null or this does not run on
+  // the callback thread, and the valid() check below is then dead code. This
+  // callback is dispatched as a queued closure on the jni thread and can run
+  // while the env is detached: callback_thread_event() posts ASSOCIATE_JVM /
+  // DISASSOCIATE_JVM (which set / null callbackEnv) asynchronously to this same
+  // thread, so during enable/disable churn the closure may execute before the
+  // attach or after the detach. Bail out *before* constructing CallbackEnv to
+  // restore graceful drop-on-teardown.
+  if (getCallbackEnv() == nullptr || !isCallbackThread()) {
+    log::error("Callback env not ready; dropping remote device properties update");
+    return;
+  }
+
   CallbackEnv sCallbackEnv(__func__);
   if (!sCallbackEnv.valid()) {
     return;
@@ -377,6 +391,17 @@ static void address_consolidate_callback(RawAddress* main_bd_addr, RawAddress* s
     return;
   }
 
+  // Bail out before constructing CallbackEnv when the JVM callback env is
+  // detached: under jni_batch_memory_management the CallbackEnv constructor
+  // asserts fatally on a null env, and addressToJByteArray() below would
+  // dereference it anyway. This closure runs on the jni thread and can be
+  // dispatched while the env is detached during enable/disable churn (see
+  // remote_device_properties_callback for the full rationale).
+  if (getCallbackEnv() == nullptr || !isCallbackThread()) {
+    log::error("Callback env not ready; dropping address consolidate update");
+    return;
+  }
+
   CallbackEnv sCallbackEnv(__func__);
 
   ScopedLocalRef<jbyteArray> main_addr(sCallbackEnv.get(),
@@ -407,6 +432,17 @@ static void le_address_associate_callback(RawAddress* main_bd_addr, RawAddress* 
   std::shared_lock<std::shared_timed_mutex> lock(jniObjMutex);
   if (!sJniCallbacksObj) {
     log::error("JNI obj is null. Failed to call JNI callback");
+    return;
+  }
+
+  // Bail out before constructing CallbackEnv when the JVM callback env is
+  // detached: under jni_batch_memory_management the CallbackEnv constructor
+  // asserts fatally on a null env, and addressToJByteArray() below would
+  // dereference it anyway. This closure runs on the jni thread and can be
+  // dispatched while the env is detached during enable/disable churn (see
+  // remote_device_properties_callback for the full rationale).
+  if (getCallbackEnv() == nullptr || !isCallbackThread()) {
+    log::error("Callback env not ready; dropping le address associate update");
     return;
   }
 
@@ -1076,16 +1112,21 @@ static bool initNative(JNIEnv* env, jobject obj, jboolean isGuest, jboolean isCo
 }
 
 static bool cleanupNative(JNIEnv* env, jobject /* obj */) {
-  std::unique_lock<std::shared_timed_mutex> lock(jniObjMutex);
-
   log::verbose("");
 
   if (!sBluetoothInterface) {
     return JNI_FALSE;
   }
 
+  // sBluetoothInterface->cleanup() synchronously shuts down the jni thread and waits
+  // for it to drain its queue. Every callback on that thread takes a shared lock on
+  // jniObjMutex, so holding the unique lock here would deadlock until
+  // MessageLoopThread::Suspend() asserts. Take the lock only after cleanup,
+  // when no more callbacks can run, to release the JNI global refs.
   sBluetoothInterface->cleanup();
   log::info("return from cleanup");
+
+  std::unique_lock<std::shared_timed_mutex> lock(jniObjMutex);
 
   if (sJniCallbacksObj) {
     env->DeleteGlobalRef(sJniCallbacksObj);

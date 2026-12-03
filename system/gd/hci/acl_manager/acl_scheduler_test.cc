@@ -415,6 +415,26 @@ TEST_F(AclSchedulerTest, CancelQueuedConnectionCallback) {
   EXPECT_THAT(future, IsSet());
 }
 
+TEST_F(AclSchedulerTest, CancelUnknownIncomingConnectionClearsStaleEntry) {
+  auto promise = std::promise<void>{};
+  auto future = promise.get_future();
+
+  // an incoming connection arrives (its Accept Connection Request will fail)
+  acl_scheduler_->RegisterPendingIncomingConnection(address1);
+
+  // an unrelated RNR to a different peer is enqueued and blocked by address1's presence
+  acl_scheduler_->EnqueueRemoteNameRequest(address2, promiseCallback(std::move(promise)),
+                                           impossibleCallback());
+  EXPECT_THAT(future.wait_for(timeout), std::future_status::timeout);
+
+  // Accept Connection Request for address1 failed; CancelAclConnection is invoked for it.
+  // It is not an outgoing/queued connection, so the existing matcher finds nothing ...
+  acl_scheduler_->CancelAclConnection(address1, impossibleCallback(), impossibleCallback());
+
+  // ... but the fix must still clear the stale incoming registration and unblock the queue.
+  EXPECT_THAT(future, IsSet());
+}
+
 TEST_F(AclSchedulerTest, RemoteNameRequestImmediatelyExecuted) {
   auto promise = std::promise<void>{};
   auto future = promise.get_future();
@@ -484,6 +504,51 @@ TEST_F(AclSchedulerTest, RemoteNameRequestCancellationWhileQueuedCallback) {
 
   // we don't dequeue the second one, since it was cancelled
   // implicitly assert that its callback was never invoked
+}
+
+TEST_F(AclSchedulerTest, RemoteNameRequestToAlreadyConnectedDeviceBypassesQueue) {
+  auto promise = std::promise<void>{};
+  auto future = promise.get_future();
+
+  // address2 is reported as already having an established ACL connection
+  acl_scheduler_->SetConnectionCheckCallback(
+          [](Address address) { return address == address2; });
+
+  // start an outgoing connection to a different, unrelated device - it stays in flight
+  acl_scheduler_->EnqueueOutgoingAclConnection(address1, impossibleCallback());
+
+  // an RNR to the already-connected device should be dispatched immediately, without waiting
+  // for the unrelated outgoing connection to complete
+  acl_scheduler_->EnqueueRemoteNameRequest(address2, promiseCallback(std::move(promise)),
+                                           impossibleCallback());
+
+  EXPECT_THAT(future, IsSet());
+
+  // clean up the still-outstanding outgoing connection
+  acl_scheduler_->ReportOutgoingAclConnectionFailure();
+}
+
+TEST_F(AclSchedulerTest, RemoteNameRequestToAlreadyConnectedDeviceCompletionAndCancel) {
+  auto start_promise = std::promise<void>{};
+  auto start_future = start_promise.get_future();
+  auto cancel_promise = std::promise<void>{};
+  auto cancel_future = cancel_promise.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback(
+          [](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(start_promise)),
+                                           impossibleCallback());
+  EXPECT_THAT(start_future, IsSet());
+
+  // cancelling a fast-path (already-connected) RNR should invoke the HCI-level cancel_request,
+  // not the queued-cancellation callback (which was never stored for the fast path)
+  acl_scheduler_->CancelRemoteNameRequest(address1, promiseCallback(std::move(cancel_promise)));
+  EXPECT_THAT(cancel_future, IsSet());
+
+  // completion should be handled cleanly (no spurious "none taking place" error) and should not
+  // disturb any other queued/outgoing operations
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
 }
 
 TEST_F(AclSchedulerTest, CancelQueuedRemoteNameRequestRemoveFromQueue) {

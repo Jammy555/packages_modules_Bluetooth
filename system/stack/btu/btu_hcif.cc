@@ -1086,6 +1086,7 @@ static void btu_hcif_hdl_command_status(uint16_t opcode, uint8_t status, const u
     // Command status event not handled by a specialized module
     case HCI_READ_RMT_CLOCK_OFFSET:    // 0x041f
     case HCI_CHANGE_CONN_PACKET_TYPE:  // 0x040f
+    case HCI_DISCONNECT:               // 0x0406
       if (hci_status != HCI_SUCCESS) {
         log::warn("Received bad command status for opcode:0x{:02x} status:{}", opcode,
                   hci_status_code_text(hci_status));

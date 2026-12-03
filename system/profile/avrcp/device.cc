@@ -155,9 +155,22 @@ void Device::VendorPacketHandler(uint8_t label, std::shared_ptr<VendorPacket> pk
           break;
         }
 
+        if (!set_vol_cmd_in_progress_ || label != set_vol_label_) {
+          // The command with this label already timed out and its volume was
+          // resent or superseded; the newer command will report its own result.
+          log::warn("{}: Ignoring stale SetAbsoluteVolume response, label={}", address_, label);
+          return;
+        }
         set_vol_cmd_in_progress_ = false;
+        set_vol_label_ = MAX_TRANSACTION_LABEL;
+        set_vol_retried_ = false;
+        std::optional<int8_t> pending = pending_volume_;
+        pending_volume_.reset();
 
         if (pkt->GetCType() == CType::REJECTED) {
+          if (pending.has_value()) {
+            SetVolume(pending.value());
+          }
           return;
         }
         auto set_vol = Packet::Specialize<SetAbsoluteVolumeResponse>(pkt);
@@ -166,14 +179,14 @@ void Device::VendorPacketHandler(uint8_t label, std::shared_ptr<VendorPacket> pk
         log::info("SET_ABSOLUTE_VOLUME label: {}, volume_: {}, last vol: {}", label, volume_, vol);
         if (volume_ != vol) {
           volume_ = vol;
-          if (pending_volume_.has_value()) {
-            log::info("Set pending volume with {}", pending_volume_.value());
-            SetVolume(pending_volume_.value());
-          } else if (volume_interface_ != nullptr) {
+          if (!pending.has_value() && volume_interface_ != nullptr) {
             volume_interface_->SetVolume(volume_);
           }
         }
-        pending_volume_.reset();
+        if (pending.has_value()) {
+          log::info("Set pending volume with {}", pending.value());
+          SetVolume(pending.value());
+        }
         break;
       }
       default:
@@ -543,7 +556,9 @@ void Device::HandleVolumeChanged(uint8_t label,
                                  const std::shared_ptr<RegisterNotificationResponse>& pkt) {
   log::verbose("interim={}", pkt->IsInterim());
 
-  pending_volume_.reset();
+  if (!set_vol_cmd_in_progress_) {
+    pending_volume_.reset();
+  }
 
   if (volume_interface_ == nullptr) {
     return;
@@ -598,12 +613,6 @@ void Device::HandleVolumeChanged(uint8_t label,
 void Device::SetVolume(int8_t volume) {
   // TODO (apanicke): Implement logic for Multi-AVRCP
   log::info("volume={}", (int)volume);
-  if (volume == volume_) {
-    log::warn("{}: Ignoring volume change same as current volume level", address_);
-    return;
-  }
-
-  volume_ = volume;
 
   bool use_returned_volume_flag = com_android_bluetooth_flags_use_returned_absolute_volume();
 
@@ -614,11 +623,24 @@ void Device::SetVolume(int8_t volume) {
       return;
     }
 
-    set_vol_cmd_in_progress_ = true;
+    if (volume == volume_) {
+      log::warn("{}: Ignoring volume change same as current volume level", address_);
+      return;
+    }
+
+    volume_ = volume;
+    SendSetAbsoluteVolume(volume);
+    return;
   }
 
-  auto request = SetAbsoluteVolumeRequestBuilder::MakeBuilder(volume);
+  if (volume == volume_) {
+    log::warn("{}: Ignoring volume change same as current volume level", address_);
+    return;
+  }
 
+  volume_ = volume;
+
+  auto request = SetAbsoluteVolumeRequestBuilder::MakeBuilder(volume);
   uint8_t label = MAX_TRANSACTION_LABEL;
   for (uint8_t i = 0; i < MAX_TRANSACTION_LABEL; i++) {
     if (active_labels_.find(i) == active_labels_.end()) {
@@ -628,6 +650,36 @@ void Device::SetVolume(int8_t volume) {
     }
   }
 
+  if (label == MAX_TRANSACTION_LABEL) {
+    log::fatal("{}: Abandon all hope, something went catastrophically wrong", address_);
+  }
+  send_message_cb_.Run(label, false, std::move(request));
+}
+
+void Device::SendSetAbsoluteVolume(int8_t volume) {
+  set_vol_cmd_in_progress_ = true;
+  set_vol_requested_ = volume;
+
+  auto request = SetAbsoluteVolumeRequestBuilder::MakeBuilder(volume);
+
+  // Start after the previous volume label so a late response to a command
+  // that timed out cannot be mistaken for the response to this one.
+  uint8_t label = MAX_TRANSACTION_LABEL;
+  for (uint8_t n = 1; n <= MAX_TRANSACTION_LABEL; n++) {
+    uint8_t i = (last_set_vol_label_ + n) % MAX_TRANSACTION_LABEL;
+    if (active_labels_.find(i) == active_labels_.end()) {
+      active_labels_.insert(i);
+      label = i;
+      break;
+    }
+  }
+
+  if (label == MAX_TRANSACTION_LABEL) {
+    log::fatal("{}: Abandon all hope, something went catastrophically wrong",
+               address_);
+  }
+  set_vol_label_ = label;
+  last_set_vol_label_ = label;
   send_message_cb_.Run(label, false, std::move(request));
 }
 
@@ -1828,11 +1880,44 @@ void Device::HandleAddressedPlayerUpdate() {
                                                   addr_player_changed_.second, false));
 }
 
+void Device::CommandTimeout(uint8_t label) {
+  if (!set_vol_cmd_in_progress_ || label != set_vol_label_) {
+    return;
+  }
+
+  // Without this the in-progress flag stays set until disconnect and every
+  // later volume change is only queued, so the remote never hears it again.
+  active_labels_.erase(label);
+  set_vol_cmd_in_progress_ = false;
+  set_vol_label_ = MAX_TRANSACTION_LABEL;
+
+  std::optional<int8_t> pending = pending_volume_;
+  pending_volume_.reset();
+
+  if (pending.has_value()) {
+    log::warn("{}: SetAbsoluteVolume timed out, sending pending volume {}", address_,
+              (int)pending.value());
+    set_vol_retried_ = false;
+    SetVolume(pending.value());
+  } else if (!set_vol_retried_) {
+    log::warn("{}: SetAbsoluteVolume timed out, retrying volume {}", address_,
+              (int)set_vol_requested_);
+    set_vol_retried_ = true;
+    SendSetAbsoluteVolume(set_vol_requested_);
+  } else {
+    log::warn("{}: SetAbsoluteVolume timed out again, giving up on volume {}", address_,
+              (int)set_vol_requested_);
+    set_vol_retried_ = false;
+  }
+}
+
 void Device::DeviceDisconnected() {
   log::info("{} : Device was disconnected", address_);
   play_pos_update_cb_.Cancel();
 
   set_vol_cmd_in_progress_ = false;
+  set_vol_label_ = MAX_TRANSACTION_LABEL;
+  set_vol_retried_ = false;
   pending_volume_.reset();
 
   // TODO (apanicke): Once the interfaces are set in the Device construction,

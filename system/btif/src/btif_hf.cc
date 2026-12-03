@@ -417,18 +417,19 @@ static void btif_hf_upstreams_evt(uint16_t event, char* p_param) {
           if (p_data->open.bd_addr == btif_hf_cb[idx].connected_bda) {
             bluetooth::metrics::LogMetricHfpRfcommChannelFail(p_data->open.bd_addr);
             log::warn(
-                    "btif_hf_cb state[{}] is not expected, possible connection "
+                    "btif_hf_cb idx {} state[{}] is not expected, possible connection "
                     "collision, ignoring AG open failure event for the same device "
                     "{}",
-                    p_data->open.status, p_data->open.bd_addr);
+                    idx, p_data->open.status, p_data->open.bd_addr);
+            reset_control_block(&btif_hf_cb[idx]);
           } else {
             bluetooth::metrics::LogMetricHfpRfcommCollisionFail(p_data->open.bd_addr);
             log::warn(
-                    "btif_hf_cb state[{}] is not expected, possible connection "
+                    "btif_hf_cb idx {} state[{}] is not expected, possible connection "
                     "collision, ignoring AG open failure event for the different "
                     "devices btif_hf_cb bda: {}, p_data bda: {}, report disconnect "
                     "state for p_data bda.",
-                    p_data->open.status, btif_hf_cb[idx].connected_bda, p_data->open.bd_addr);
+                    idx, p_data->open.status, btif_hf_cb[idx].connected_bda, p_data->open.bd_addr);
             bt_hf_callbacks->ConnectionStateCallback(BTHF_CONNECTION_STATE_DISCONNECTED,
                                                      &(p_data->open.bd_addr), p_data->open.status);
             bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HFP_COLLISON_AT_AG_OPEN);
@@ -804,9 +805,11 @@ static void bte_hf_evt(tBTA_AG_EVT event, tBTA_AG* p_data) {
     param_len = sizeof(tBTA_AG_OPEN);
   } else if (BTA_AG_CONN_EVT == event) {
     param_len = sizeof(tBTA_AG_CONN);
-  } else if ((BTA_AG_CLOSE_EVT == event) || (BTA_AG_AUDIO_OPEN_EVT == event) ||
+  } else if ((BTA_AG_AUDIO_OPEN_EVT == event) ||
              (BTA_AG_AUDIO_CLOSE_EVT == event)) {
     param_len = sizeof(tBTA_AG_HDR);
+  } else if (BTA_AG_CLOSE_EVT == event) {
+    param_len = sizeof(tBTA_AG_CLOSE);
   } else if (p_data) {
     param_len = sizeof(tBTA_AG_VAL);
   }
